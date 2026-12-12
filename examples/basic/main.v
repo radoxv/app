@@ -344,7 +344,28 @@ fn run() ! {
 		urep.destroy()
 	}
 
-	println('app=${app.version} width=${w} entities=${world.entity_count()} chunks=${chunks.len()} plugin_out=${cres.output.len}')
+	w_s := w.str()
+	e_s := world.entity_count().str()
+	c_s := chunks.len().str()
+	p_s := cres.output.len.str()
+	defer {
+		unsafe {
+			w_s.free()
+			e_s.free()
+			c_s.free()
+			p_s.free()
+		}
+	}
+	print('app=')
+	print(app.version)
+	print(' width=')
+	print(w_s)
+	print(' entities=')
+	print(e_s)
+	print(' chunks=')
+	print(c_s)
+	print(' plugin_out=')
+	println(p_s)
 }
 
 fn main() {

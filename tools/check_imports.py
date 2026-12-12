@@ -43,6 +43,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'codec.text',
         'memory',
         'observe',
+        'strconv',
         'sync',
     },
     'app.media': {

@@ -50,7 +50,7 @@ lower layers pinned in `.github/workflows/ci.yml` `v_deps` and enforced by
 - `radoxv/state`: `state` (`Revision`, `Effect`, `EffectSpec`, `EffectCollector`, `InvariantFn`)
 - `radoxv/inspect`: `inspect` (`Digest`, `sha256_bytes`)
 - `radoxv/security`: `security.capabilities`, `security.sandbox`, `security.updates`
-- Audited `vlib` only: `math`, `os` (bounded open/read without `os.stat`), `sync`
+- Audited `vlib` only: `math`, `os` (bounded open/read without `os.stat`), `strconv`, `sync`
 
 Forbidden in production: `drift_v`, `log` (`vlib/log`), and all lateral or
 upper repositories (`wire`, `iot`, `ai`, `tensor`, `compute`, `query`,

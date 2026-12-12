@@ -3,7 +3,7 @@
 - **V6 Surface:** `terminal` (P2)
 - **Error Code Range:** `160200..160299`
 - **DRIFT Contract:** [`.drift/contracts/app-terminal.toml`](../../.drift/contracts/app-terminal.toml)
-- **Runtime Imports:** `app`, `base.context as bctx`, `base.errors`, `codec.json`, `codec.text`, `memory`, `observe`, `sync`
+- **Runtime Imports:** `app`, `base.context as bctx`, `base.errors`, `codec.json`, `codec.text`, `memory`, `observe`, `strconv`, `sync`
 
 ## Purpose
 

@@ -12,6 +12,7 @@ import codec.json
 import codec.text
 import memory
 import observe
+import strconv
 import sync
 
 // Stable POSIX-aligned exit codes.
@@ -115,23 +116,239 @@ pub fn (c TerminalCaps) effective_color() ColorPolicy {
 	return c.color
 }
 
+fn is_zero_width_cp(cp u32) bool {
+	if cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) {
+		return true
+	}
+	if (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x1ab0 && cp <= 0x1aff)
+		|| (cp >= 0x1dc0 && cp <= 0x1dff) || (cp >= 0x20d0 && cp <= 0x20ff)
+		|| (cp >= 0xfe20 && cp <= 0xfe2f) || (cp >= 0x200b && cp <= 0x200f)
+		|| (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) {
+		return true
+	}
+	return false
+}
+
+fn is_emoji_wide_cp(cp u32) bool {
+	return (cp >= 0x1f1e6 && cp <= 0x1f1ff)
+		|| (cp >= 0x1f300 && cp <= 0x1faf8) || (cp >= 0x2600 && cp <= 0x27bf)
+		|| (cp >= 0x231a && cp <= 0x23ff) || (cp >= 0x2b00 && cp <= 0x2bff)
+}
+
+fn is_east_asian_wide_cp(cp u32) bool {
+	if (cp >= 0x1100 && cp <= 0x115f) || cp == 0x2329 || cp == 0x232a
+		|| (cp >= 0x2e80 && cp <= 0x303e) || (cp >= 0x3041 && cp <= 0x33ff)
+		|| (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff)
+		|| (cp >= 0xa960 && cp <= 0xa97c) || (cp >= 0xac00 && cp <= 0xd7a3)
+		|| (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe10 && cp <= 0xfe19)
+		|| (cp >= 0xfe30 && cp <= 0xfe6f) || (cp >= 0xff01 && cp <= 0xff60)
+		|| (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x20000 && cp <= 0x3fffd) {
+		return true
+	}
+	return is_emoji_wide_cp(cp)
+}
+
+fn grapheme_display_width(tv text.TextView, g text.Grapheme) int {
+	sub := tv.slice_bytes(g.start, g.end) or {
+		errors.destroy_error(err)
+		return 1
+	}
+	mut has_non_zero := false
+	mut primary_cp := u32(0)
+	for cps in sub.codepoints() {
+		if is_emoji_wide_cp(cps.cp) {
+			return 2
+		}
+		if !has_non_zero && !is_zero_width_cp(cps.cp) {
+			has_non_zero = true
+			primary_cp = cps.cp
+		}
+	}
+	if !has_non_zero {
+		return 0
+	}
+	if is_east_asian_wide_cp(primary_cp) {
+		return 2
+	}
+	return 1
+}
+
 // display_width returns the terminal column width of a valid UTF-8 string.
 // Rejects invalid UTF-8 fail-closed with err_invalid_utf8.
 pub fn display_width(s string) !int {
-	_ = text.view(s) or {
+	tv := text.view(s) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid utf-8 in display_width')
 	}
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.display_width not implemented in phase 3 interface')
+	mut total := 0
+	for g in tv.graphemes() {
+		total += grapheme_display_width(tv, g)
+	}
+	return total
+}
+
+fn probe_kind_name(k app.ProbeKind) string {
+	return match k {
+		.liveness { 'liveness' }
+		.readiness { 'readiness' }
+		else { 'unset' }
+	}
+}
+
+fn health_status_name(s app.HealthStatus) string {
+	return match s {
+		.healthy { 'healthy' }
+		.degraded { 'degraded' }
+		.unhealthy { 'unhealthy' }
+		else { 'unset' }
+	}
+}
+
+fn append_bytes_buf(mut buf []u8, ptr &u8, len int) {
+	if len <= 0 || ptr == unsafe { nil } {
+		return
+	}
+	for i := 0; i < len; i++ {
+		buf << unsafe { ptr[i] }
+	}
+}
+
+fn append_str_buf(mut buf []u8, s string) {
+	append_bytes_buf(mut buf, s.str, s.len)
+}
+
+fn append_u64_buf(mut buf []u8, v u64) {
+	if v == 0 {
+		buf << `0`
+		return
+	}
+	mut tmp := [20]u8{}
+	mut n := 0
+	mut cur := v
+	for cur > 0 {
+		tmp[n] = u8(`0` + (cur % 10))
+		n++
+		cur /= 10
+	}
+	for i := n - 1; i >= 0; i-- {
+		buf << tmp[i]
+	}
+}
+
+fn append_i64_buf(mut buf []u8, v i64) {
+	if v < 0 {
+		buf << `-`
+		if v == min_i64 {
+			append_u64_buf(mut buf, u64(max_i64) + 1)
+		} else {
+			append_u64_buf(mut buf, u64(-v))
+		}
+		return
+	}
+	append_u64_buf(mut buf, u64(v))
 }
 
 // format_health_report_into serializes an app.HealthReport as human text or RFC 8259 JSON into dst (error-atomic).
 pub fn format_health_report_into(report &app.HealthReport, mut dst []u8, format OutputFormat) !int {
-	_ = report
-	_ = dst
-	_ = format
-	_ = json.EscapePolicy.minimal
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.format_health_report_into not implemented in phase 3 interface')
+	if report == unsafe { nil } || !report.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized health report')
+	}
+	if format == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset output format')
+	}
+	if format == .json_machine {
+		limits := json.JsonLimits{
+			max_bytes:        1024 * 1024
+			max_depth:        16
+			max_tokens:       65536
+			max_string_bytes: 65536
+			max_members:      4096
+		}
+		mut oenc := json.new_encoder(256, limits, .minimal) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to initialize json encoder')
+		}
+		defer {
+			oenc.destroy()
+		}
+		oenc.begin_object()!
+		oenc.write_key('kind')!
+		oenc.write_string(probe_kind_name(report.kind))!
+		oenc.write_key('overall')!
+		oenc.write_string(health_status_name(report.overall))!
+		oenc.write_key('checked_at_mono_ns')!
+		oenc.write_u64(report.checked_at_mono_ns)!
+		oenc.write_key('healthy_count')!
+		oenc.write_i64(i64(report.healthy_count))!
+		oenc.write_key('degraded_count')!
+		oenc.write_i64(i64(report.degraded_count))!
+		oenc.write_key('unhealthy_count')!
+		oenc.write_i64(i64(report.unhealthy_count))!
+		oenc.write_key('services')!
+		oenc.begin_array()!
+		for i := 0; i < report.services.len; i++ {
+			sv := report.services[i]
+			oenc.begin_object()!
+			oenc.write_key('name')!
+			oenc.write_string(sv.name)!
+			oenc.write_key('kind')!
+			oenc.write_string(probe_kind_name(sv.kind))!
+			oenc.write_key('status')!
+			oenc.write_string(health_status_name(sv.status))!
+			oenc.write_key('error_code')!
+			oenc.write_i64(i64(sv.error_code))!
+			oenc.end_object()!
+		}
+		oenc.end_array()!
+		oenc.end_object()!
+		oenc.finish()!
+		n := oenc.written_len()
+		if dst.len < n {
+			return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for health report')
+		}
+		view := oenc.bytes_view()
+		if n > 0 {
+			unsafe { vmemcpy(dst.data, view.data, n) }
+		}
+		return n
+	}
+	mut buf := []u8{cap: 256}
+	unsafe {
+		buf.flags.set(.noslices)
+	}
+	defer {
+		if buf.cap > 0 {
+			unsafe { buf.free() }
+		}
+	}
+	append_str_buf(mut buf, 'kind=')
+	append_str_buf(mut buf, probe_kind_name(report.kind))
+	append_str_buf(mut buf, ' overall=')
+	append_str_buf(mut buf, health_status_name(report.overall))
+	append_str_buf(mut buf, ' healthy=')
+	append_i64_buf(mut buf, i64(report.healthy_count))
+	append_str_buf(mut buf, ' degraded=')
+	append_i64_buf(mut buf, i64(report.degraded_count))
+	append_str_buf(mut buf, ' unhealthy=')
+	append_i64_buf(mut buf, i64(report.unhealthy_count))
+	append_str_buf(mut buf, '\n')
+	for i := 0; i < report.services.len; i++ {
+		sv := report.services[i]
+		append_str_buf(mut buf, '  ')
+		append_str_buf(mut buf, sv.name)
+		append_str_buf(mut buf, ': ')
+		append_str_buf(mut buf, health_status_name(sv.status))
+		append_str_buf(mut buf, ' (code=')
+		append_i64_buf(mut buf, i64(sv.error_code))
+		append_str_buf(mut buf, ')\n')
+	}
+	if dst.len < buf.len {
+		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for health report')
+	}
+	if buf.len > 0 {
+		unsafe { vmemcpy(dst.data, buf.data, buf.len) }
+	}
+	return buf.len
 }
 
 // FlagSpec defines one named CLI flag (optional single ASCII short flag).
@@ -280,16 +497,28 @@ mut:
 
 // write_stdout appends data bytes to the stdout buffer (error-atomic on limit overflow).
 pub fn (mut s CliStreams) write_stdout(data []u8) ! {
-	_ = s
-	_ = data
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.write_stdout not implemented in phase 3 interface')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized cli streams')
+	}
+	if data.len > s.max_bytes - s.out_buf.len {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'stdout exceeds max_output_bytes')
+	}
+	for b in data {
+		s.out_buf << b
+	}
 }
 
 // write_stderr appends diagnostic bytes to the stderr buffer (error-atomic on limit overflow).
 pub fn (mut s CliStreams) write_stderr(data []u8) ! {
-	_ = s
-	_ = data
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.write_stderr not implemented in phase 3 interface')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized cli streams')
+	}
+	if data.len > s.max_bytes - s.err_buf.len {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'stderr exceeds max_output_bytes')
+	}
+	for b in data {
+		s.err_buf << b
+	}
 }
 
 // destroy frees stdout and stderr buffers idempotently under -gc none.
@@ -425,7 +654,21 @@ mut:
 // new_cli constructs a bounded Cli from validated CliConfig.
 pub fn new_cli(cfg CliConfig) !Cli {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.new_cli not implemented in phase 3 interface')
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	init_cap := if cfg.max_commands < 16 { cfg.max_commands } else { 16 }
+	mut commands := []StoredCommand{cap: init_cap}
+	unsafe {
+		commands.flags.set(.noslices)
+	}
+	return Cli{
+		mtx:         mtx
+		cfg:         cfg
+		app_name:    cfg.app_name.clone()
+		app_version: cfg.app_version.clone()
+		commands:    commands
+		initialized: true
+	}
 }
 
 // is_valid reports whether c is initialized.
@@ -435,24 +678,436 @@ pub fn (c &Cli) is_valid() bool {
 
 // add_command registers a validated CommandSpec (error-atomic on duplicate or capacity overflow).
 pub fn (mut c Cli) add_command(spec CommandSpec) ! {
-	_ = c
+	if !c.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized cli')
+	}
 	spec.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.add_command not implemented in phase 3 interface')
+	c.mtx.lock()
+	defer {
+		c.mtx.unlock()
+	}
+	if c.commands.len >= c.cfg.max_commands {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'command count exceeds max_commands')
+	}
+	for i := 0; i < c.commands.len; i++ {
+		if c.commands[i].name == spec.name {
+			return errors.new_literal(err_duplicate_spec, .conflict, 'duplicate command name')
+		}
+	}
+	mut sflags := []StoredFlag{cap: spec.flags.len}
+	unsafe {
+		sflags.flags.set(.noslices)
+	}
+	for i := 0; i < spec.flags.len; i++ {
+		f := spec.flags[i]
+		sflags << StoredFlag{
+			name:     if f.name == '' { '' } else { f.name.clone() }
+			short:    f.short
+			kind:     f.kind
+			required: f.required
+			help:     if f.help == '' { '' } else { f.help.clone() }
+		}
+	}
+	c.commands << StoredCommand{
+		name:      spec.name.clone()
+		summary:   if spec.summary == '' { '' } else { spec.summary.clone() }
+		flags:     sflags
+		handler:   spec.handler
+		user_data: spec.user_data
+	}
+}
+
+fn find_stored_flag_by_name(flags []StoredFlag, name string) int {
+	for i := 0; i < flags.len; i++ {
+		if flags[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+fn find_stored_flag_by_short(flags []StoredFlag, short u8) int {
+	for i := 0; i < flags.len; i++ {
+		if flags[i].short != 0 && flags[i].short == short {
+			return i
+		}
+	}
+	return -1
+}
+
+fn set_parsed_flag_bool(mut parsed ParsedArgs, name string, val bool) {
+	for i := 0; i < parsed.flags.len; i++ {
+		if parsed.flags[i].name == name {
+			parsed.flags[i] = ParsedFlag{
+				name:     parsed.flags[i].name
+				kind:     .flag_bool
+				bool_val: val
+			}
+			return
+		}
+	}
+	parsed.flags << ParsedFlag{
+		name:     name.clone()
+		kind:     .flag_bool
+		bool_val: val
+	}
+}
+
+fn set_parsed_flag_string(mut parsed ParsedArgs, name string, val string) {
+	for i := 0; i < parsed.flags.len; i++ {
+		if parsed.flags[i].name == name {
+			if parsed.flags[i].str_val.len > 0 {
+				unsafe { parsed.flags[i].str_val.free() }
+			}
+			parsed.flags[i] = ParsedFlag{
+				name:    parsed.flags[i].name
+				kind:    .flag_string
+				str_val: if val == '' { '' } else { val.clone() }
+			}
+			return
+		}
+	}
+	parsed.flags << ParsedFlag{
+		name:    name.clone()
+		kind:    .flag_string
+		str_val: if val == '' { '' } else { val.clone() }
+	}
+}
+
+fn set_parsed_flag_int(mut parsed ParsedArgs, name string, val i64) {
+	for i := 0; i < parsed.flags.len; i++ {
+		if parsed.flags[i].name == name {
+			parsed.flags[i] = ParsedFlag{
+				name:    parsed.flags[i].name
+				kind:    .flag_int
+				int_val: val
+			}
+			return
+		}
+	}
+	parsed.flags << ParsedFlag{
+		name:    name.clone()
+		kind:    .flag_int
+		int_val: val
+	}
+}
+
+fn (c &Cli) parse_locked(args []string) !(ParsedArgs, int) {
+	if args.len > c.cfg.max_args {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'argument count exceeds max_args')
+	}
+	for i := 0; i < args.len; i++ {
+		_ = text.view(args[i]) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid utf-8 in cli arguments')
+		}
+	}
+	mut pflags := []ParsedFlag{cap: 8}
+	mut pos := []string{cap: 8}
+	unsafe {
+		pflags.flags.set(.noslices)
+		pos.flags.set(.noslices)
+	}
+	if args.len == 0 || args[0] == '--help' || args[0] == '-h' {
+		return ParsedArgs{
+			cmd_name:    ''
+			flags:       pflags
+			positionals: pos
+			help_req:    true
+			initialized: true
+		}, -1
+	}
+	mut cmd_idx := -1
+	for i := 0; i < c.commands.len; i++ {
+		if c.commands[i].name == args[0] {
+			cmd_idx = i
+			break
+		}
+	}
+	if cmd_idx < 0 {
+		unsafe {
+			pflags.free()
+			pos.free()
+		}
+		return errors.new_literal(err_unknown_command, .invalid_input, 'unknown command')
+	}
+	cmd := c.commands[cmd_idx]
+	mut parsed := ParsedArgs{
+		cmd_name:    cmd.name.clone()
+		flags:       pflags
+		positionals: pos
+		help_req:    false
+		initialized: true
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			parsed.destroy()
+		}
+	}
+	mut end_of_flags := false
+	mut i := 1
+	for i < args.len {
+		arg := args[i]
+		if !end_of_flags && arg == '--' {
+			end_of_flags = true
+			i++
+			continue
+		}
+		if !end_of_flags && (arg == '--help' || arg == '-h') {
+			parsed.help_req = true
+			i++
+			continue
+		}
+		if !end_of_flags && arg.len > 2 && arg[0] == `-` && arg[1] == `-` {
+			rest := arg[2..]
+			eq_idx := rest.index_u8(`=`)
+			if eq_idx >= 0 {
+				fname := rest[..eq_idx]
+				fval := rest[eq_idx + 1..]
+				unsafe { rest.free() }
+				fidx := find_stored_flag_by_name(cmd.flags, fname)
+				unsafe { fname.free() }
+				if fidx < 0 {
+					unsafe { fval.free() }
+					return errors.new_literal(err_unknown_flag, .invalid_input, 'unknown flag')
+				}
+				fspec := cmd.flags[fidx]
+				match fspec.kind {
+					.flag_bool {
+						if fval == 'true' {
+							set_parsed_flag_bool(mut parsed, fspec.name, true)
+						} else if fval == 'false' {
+							set_parsed_flag_bool(mut parsed, fspec.name, false)
+						} else {
+							unsafe { fval.free() }
+							return errors.new_literal(err_invalid_input, .invalid_input, 'invalid bool flag value')
+						}
+					}
+					.flag_string {
+						set_parsed_flag_string(mut parsed, fspec.name, fval)
+					}
+					.flag_int {
+						iv := strconv.parse_int(fval, 10, 64) or {
+							errors.destroy_error(err)
+							unsafe { fval.free() }
+							return errors.new_literal(err_invalid_input, .invalid_input, 'invalid integer flag value')
+						}
+						set_parsed_flag_int(mut parsed, fspec.name, iv)
+					}
+					else {}
+				}
+				unsafe { fval.free() }
+				i++
+				continue
+			}
+			fidx := find_stored_flag_by_name(cmd.flags, rest)
+			unsafe { rest.free() }
+			if fidx < 0 {
+				return errors.new_literal(err_unknown_flag, .invalid_input, 'unknown flag')
+			}
+			fspec := cmd.flags[fidx]
+			if fspec.kind == .flag_bool {
+				set_parsed_flag_bool(mut parsed, fspec.name, true)
+				i++
+				continue
+			}
+			if i + 1 >= args.len {
+				return errors.new_literal(err_missing_flag_value, .invalid_input, 'missing flag value')
+			}
+			val := args[i + 1]
+			if fspec.kind == .flag_string {
+				set_parsed_flag_string(mut parsed, fspec.name, val)
+			} else if fspec.kind == .flag_int {
+				iv := strconv.parse_int(val, 10, 64) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_invalid_input, .invalid_input, 'invalid integer flag value')
+				}
+				set_parsed_flag_int(mut parsed, fspec.name, iv)
+			}
+			i += 2
+			continue
+		}
+		if !end_of_flags && arg.len >= 2 && arg[0] == `-` {
+			if arg.len != 2 {
+				return errors.new_literal(err_unknown_flag, .invalid_input, 'unknown short flag')
+			}
+			fidx := find_stored_flag_by_short(cmd.flags, arg[1])
+			if fidx < 0 {
+				return errors.new_literal(err_unknown_flag, .invalid_input, 'unknown short flag')
+			}
+			fspec := cmd.flags[fidx]
+			if fspec.kind == .flag_bool {
+				set_parsed_flag_bool(mut parsed, fspec.name, true)
+				i++
+				continue
+			}
+			if i + 1 >= args.len {
+				return errors.new_literal(err_missing_flag_value, .invalid_input, 'missing short flag value')
+			}
+			val := args[i + 1]
+			if fspec.kind == .flag_string {
+				set_parsed_flag_string(mut parsed, fspec.name, val)
+			} else if fspec.kind == .flag_int {
+				iv := strconv.parse_int(val, 10, 64) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_invalid_input, .invalid_input, 'invalid integer flag value')
+				}
+				set_parsed_flag_int(mut parsed, fspec.name, iv)
+			}
+			i += 2
+			continue
+		}
+		parsed.positionals << if arg == '' { '' } else { arg.clone() }
+		i++
+	}
+	if !parsed.help_req {
+		for f in cmd.flags {
+			if f.required {
+				mut found := false
+				for pf in parsed.flags {
+					if pf.name == f.name {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return errors.new_literal(err_missing_flag_value, .invalid_input, 'missing required flag')
+				}
+			}
+		}
+	}
+	ok = true
+	return parsed, cmd_idx
 }
 
 // parse validates and parses args into a typed ParsedArgs value.
 pub fn (c &Cli) parse(args []string) !ParsedArgs {
-	_ = c
-	_ = args
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.parse not implemented in phase 3 interface')
+	if !c.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized cli')
+	}
+	mut m := c.mtx
+	m.lock()
+	defer {
+		m.unlock()
+	}
+	parsed, _ := c.parse_locked(args)!
+	return parsed
+}
+
+fn is_cli_usage_error(code int) bool {
+	return code == err_unknown_command || code == err_unknown_flag
+		|| code == err_missing_flag_value || code == err_invalid_input
+}
+
+fn build_bounded_bytes(msg string, max_bytes int) []u8 {
+	n := if msg.len <= max_bytes { msg.len } else { max_bytes }
+	mut out := []u8{cap: n}
+	unsafe {
+		out.flags.set(.noslices)
+	}
+	for i := 0; i < n; i++ {
+		out << msg[i]
+	}
+	return out
 }
 
 // run parses args and dispatches the command; usage errors write exclusively to stderr and return exit_usage (2).
 pub fn (mut c Cli) run(mut ctx bctx.Context, args []string) !RunOutcome {
-	_ = c
-	_ = ctx
-	_ = args
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.run not implemented in phase 3 interface')
+	if !c.is_valid() || ctx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized cli or context')
+	}
+	c.mtx.lock()
+	mut parsed, cmd_idx := c.parse_locked(args) or {
+		c.mtx.unlock()
+		code := errors.code_of(err)
+		if is_cli_usage_error(code) {
+			msg := err.msg()
+			err_bytes := build_bounded_bytes(msg, c.cfg.max_output_bytes)
+			unsafe { msg.free() }
+			errors.destroy_error(err)
+			return RunOutcome{
+				exit_code:   exit_usage
+				stdout:      []u8{}
+				stderr:      err_bytes
+				initialized: true
+			}
+		}
+		return err
+	}
+	mut handler := CommandHandlerFn(unsafe { nil })
+	mut user_data := unsafe { nil }
+	mut help_buf := []u8{}
+	if !parsed.help_req && cmd_idx >= 0 {
+		handler = c.commands[cmd_idx].handler
+		user_data = c.commands[cmd_idx].user_data
+	} else {
+		mut htmp := []u8{cap: 128}
+		unsafe {
+			htmp.flags.set(.noslices)
+		}
+		append_str_buf(mut htmp, c.app_name)
+		append_str_buf(mut htmp, ' ')
+		append_str_buf(mut htmp, c.app_version)
+		append_str_buf(mut htmp, '\n')
+		n := if htmp.len <= c.cfg.max_output_bytes { htmp.len } else { c.cfg.max_output_bytes }
+		help_buf = []u8{cap: n}
+		unsafe {
+			help_buf.flags.set(.noslices)
+		}
+		for idx := 0; idx < n; idx++ {
+			help_buf << htmp[idx]
+		}
+		unsafe { htmp.free() }
+	}
+	c.mtx.unlock()
+	mut parsed_ptr := &ParsedArgs{
+		cmd_name:    parsed.cmd_name
+		flags:       parsed.flags
+		positionals: parsed.positionals
+		help_req:    parsed.help_req
+		initialized: parsed.initialized
+	}
+	defer {
+		parsed_ptr.destroy()
+		unsafe { free(parsed_ptr) }
+	}
+	if parsed_ptr.help_req {
+		return RunOutcome{
+			exit_code:   exit_ok
+			stdout:      help_buf
+			stderr:      []u8{}
+			initialized: true
+		}
+	}
+	mut streams_ptr := &CliStreams{
+		max_bytes:   c.cfg.max_output_bytes
+		out_buf:     []u8{cap: 64}
+		err_buf:     []u8{cap: 64}
+		initialized: true
+	}
+	unsafe {
+		streams_ptr.out_buf.flags.set(.noslices)
+		streams_ptr.err_buf.flags.set(.noslices)
+	}
+	defer {
+		streams_ptr.destroy()
+		unsafe { free(streams_ptr) }
+	}
+	exit_code := handler(mut ctx, parsed_ptr, mut streams_ptr, user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_handler_failed, .unavailable, 'command handler failed')
+	}
+	out_b := streams_ptr.out_buf
+	err_b := streams_ptr.err_buf
+	streams_ptr.out_buf = []u8{}
+	streams_ptr.err_buf = []u8{}
+	return RunOutcome{
+		exit_code:   exit_code
+		stdout:      out_b
+		stderr:      err_b
+		initialized: true
+	}
 }
 
 // destroy frees all stored commands and internal mutex idempotently under -gc none.
@@ -537,7 +1192,27 @@ mut:
 // new_table creates an empty bounded Table from validated TableConfig.
 pub fn new_table(cfg TableConfig) !Table {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.new_table not implemented in phase 3 interface')
+	mut aligns := []ColumnAlign{cap: cfg.max_columns}
+	unsafe {
+		aligns.flags.set(.noslices)
+	}
+	for i := 0; i < cfg.max_columns; i++ {
+		a := if i < cfg.align.len { cfg.align[i] } else { ColumnAlign.left }
+		aligns << a
+	}
+	mut headers := []string{cap: cfg.max_columns}
+	mut rows_arr := [][]string{cap: 8}
+	unsafe {
+		headers.flags.set(.noslices)
+		rows_arr.flags.set(.noslices)
+	}
+	return Table{
+		cfg:         cfg
+		aligns:      aligns
+		headers:     headers
+		rows:        rows_arr
+		initialized: true
+	}
 }
 
 // is_valid reports whether t is initialized.
@@ -547,25 +1222,238 @@ pub fn (t &Table) is_valid() bool {
 
 // set_headers sets UTF-8 column headers (error-atomic).
 pub fn (mut t Table) set_headers(headers []string) ! {
-	_ = t
-	_ = headers
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.set_headers not implemented in phase 3 interface')
+	if !t.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized table')
+	}
+	if headers.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'headers cannot be empty')
+	}
+	if headers.len > t.cfg.max_columns {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'headers exceed max_columns')
+	}
+	if t.rows.len > 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'cannot change headers after adding rows')
+	}
+	for i := 0; i < headers.len; i++ {
+		_ = text.view(headers[i]) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid utf-8 in table header')
+		}
+	}
+	mut new_h := []string{cap: headers.len}
+	unsafe {
+		new_h.flags.set(.noslices)
+	}
+	for i := 0; i < headers.len; i++ {
+		new_h << if headers[i] == '' { '' } else { headers[i].clone() }
+	}
+	if t.headers.cap > 0 {
+		unsafe { t.headers.free() }
+	}
+	t.headers = new_h
 }
 
 // add_row appends one UTF-8 row matching header column count (error-atomic).
 pub fn (mut t Table) add_row(cells []string) ! {
-	_ = t
-	_ = cells
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.add_row not implemented in phase 3 interface')
+	if !t.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized table')
+	}
+	if t.headers.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'table headers must be set before adding rows')
+	}
+	if cells.len != t.headers.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'row column count does not match headers')
+	}
+	if t.rows.len >= t.cfg.max_rows {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'row count exceeds max_rows')
+	}
+	for i := 0; i < cells.len; i++ {
+		_ = text.view(cells[i]) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid utf-8 in table cell')
+		}
+	}
+	mut row := []string{cap: cells.len}
+	unsafe {
+		row.flags.set(.noslices)
+	}
+	for i := 0; i < cells.len; i++ {
+		row << if cells[i] == '' { '' } else { cells[i].clone() }
+	}
+	t.rows << row
+}
+
+fn append_spaces(mut buf []u8, n int) {
+	for i := 0; i < n; i++ {
+		buf << ` `
+	}
+}
+
+fn append_truncated_cell(mut buf []u8, cell string, max_cols int, policy TruncatePolicy) ! {
+	tv := text.view(cell) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid utf-8 in table cell')
+	}
+	use_ellipsis := policy == .ellipsis && max_cols >= 3
+	budget := if use_ellipsis { max_cols - 3 } else { max_cols }
+	mut used := 0
+	mut byte_end := 0
+	for g in tv.graphemes() {
+		gw := grapheme_display_width(tv, g)
+		if used + gw > budget {
+			break
+		}
+		used += gw
+		byte_end = g.end
+	}
+	if byte_end > 0 {
+		append_bytes_buf(mut buf, cell.str, byte_end)
+	}
+	if use_ellipsis {
+		append_str_buf(mut buf, '...')
+		used += 3
+	}
+	if used < max_cols {
+		append_spaces(mut buf, max_cols - used)
+	}
+}
+
+fn append_table_row_human(mut buf []u8, row []string, col_w []int, aligns []ColumnAlign, policy TruncatePolicy) ! {
+	for c := 0; c < row.len; c++ {
+		if c > 0 {
+			append_str_buf(mut buf, '  ')
+		}
+		cell := row[c]
+		cw := display_width(cell)!
+		w := col_w[c]
+		if cw <= w {
+			pad := w - cw
+			if aligns[c] == .right {
+				append_spaces(mut buf, pad)
+				append_str_buf(mut buf, cell)
+			} else {
+				append_str_buf(mut buf, cell)
+				append_spaces(mut buf, pad)
+			}
+		} else {
+			append_truncated_cell(mut buf, cell, w, policy)!
+		}
+	}
+	buf << `\n`
 }
 
 // render_into writes the formatted table bounded to width columns into dst (error-atomic).
 pub fn (t &Table) render_into(mut dst []u8, width int) !int {
-	_ = t
-	_ = dst
-	_ = width
-	_ = memory.err_overflow
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.render_into not implemented in phase 3 interface')
+	if !t.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized table')
+	}
+	if width <= 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'table width must be positive')
+	}
+	if t.headers.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'table has no headers')
+	}
+	if t.cfg.output == .json_machine {
+		limits := json.JsonLimits{
+			max_bytes:        1024 * 1024
+			max_depth:        16
+			max_tokens:       65536
+			max_string_bytes: 65536
+			max_members:      4096
+		}
+		mut oenc := json.new_encoder(256, limits, .minimal) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to initialize json encoder')
+		}
+		defer {
+			oenc.destroy()
+		}
+		oenc.begin_array()!
+		for r := 0; r < t.rows.len; r++ {
+			oenc.begin_object()!
+			for c := 0; c < t.headers.len; c++ {
+				oenc.write_key(t.headers[c])!
+				oenc.write_string(t.rows[r][c])!
+			}
+			oenc.end_object()!
+		}
+		oenc.end_array()!
+		oenc.finish()!
+		n := oenc.written_len()
+		if dst.len < n {
+			return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for json table')
+		}
+		view := oenc.bytes_view()
+		if n > 0 {
+			unsafe { vmemcpy(dst.data, view.data, n) }
+		}
+		return n
+	}
+	cols := t.headers.len
+	sep_w := 2 * (cols - 1)
+	if width < cols + sep_w {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'table width too narrow for columns')
+	}
+	mut col_w := []int{len: cols, cap: cols}
+	defer {
+		if col_w.cap > 0 {
+			unsafe { col_w.free() }
+		}
+	}
+	for c := 0; c < cols; c++ {
+		mut max_w := display_width(t.headers[c])!
+		for r := 0; r < t.rows.len; r++ {
+			cw := display_width(t.rows[r][c])!
+			if cw > max_w {
+				max_w = cw
+			}
+		}
+		col_w[c] = if max_w > 0 { max_w } else { 1 }
+	}
+	mut total_w := sep_w
+	for c := 0; c < cols; c++ {
+		total_w += col_w[c]
+	}
+	if total_w > width {
+		if t.cfg.truncate == .error_on_overflow {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'table exceeds width under error_on_overflow')
+		}
+		for total_w > width {
+			mut best_c := -1
+			mut best_w := 1
+			for c := 0; c < cols; c++ {
+				if col_w[c] > best_w {
+					best_w = col_w[c]
+					best_c = c
+				}
+			}
+			if best_c < 0 {
+				break
+			}
+			col_w[best_c]--
+			total_w--
+		}
+	}
+	mut out := []u8{cap: 256}
+	unsafe {
+		out.flags.set(.noslices)
+	}
+	defer {
+		if out.cap > 0 {
+			unsafe { out.free() }
+		}
+	}
+	append_table_row_human(mut out, t.headers, col_w, t.aligns, t.cfg.truncate)!
+	for r := 0; r < t.rows.len; r++ {
+		append_table_row_human(mut out, t.rows[r], col_w, t.aligns, t.cfg.truncate)!
+	}
+	if dst.len < out.len {
+		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for table')
+	}
+	if out.len > 0 {
+		unsafe { vmemcpy(dst.data, out.data, out.len) }
+	}
+	return out.len
 }
 
 // destroy frees all owned headers and rows idempotently under -gc none.
@@ -638,16 +1526,34 @@ pub:
 // Single owner; call destroy() idempotently under -gc none.
 pub struct Screen {
 mut:
-	cfg         ScreenConfig
-	front       []Cell
-	back        []Cell
-	initialized bool
+	cfg            ScreenConfig
+	front          []Cell
+	back           []Cell
+	front_clusters []string
+	back_clusters  []string
+	initialized    bool
 }
 
 // new_screen constructs a cleared double-buffered Screen from validated ScreenConfig.
 pub fn new_screen(cfg ScreenConfig) !Screen {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.new_screen not implemented in phase 3 interface')
+	n_cells := cfg.width * cfg.height
+	blank := Cell{
+		rune_val: u32(` `)
+		width:    1
+	}
+	mut front := []Cell{len: n_cells, cap: n_cells, init: blank}
+	mut back := []Cell{len: n_cells, cap: n_cells, init: blank}
+	mut front_clusters := []string{len: n_cells, cap: n_cells, init: ''}
+	mut back_clusters := []string{len: n_cells, cap: n_cells, init: ''}
+	return Screen{
+		cfg:            cfg
+		front:          front
+		back:           back
+		front_clusters: front_clusters
+		back_clusters:  back_clusters
+		initialized:    true
+	}
 }
 
 // is_valid reports whether s is initialized.
@@ -655,38 +1561,248 @@ pub fn (s &Screen) is_valid() bool {
 	return s.initialized
 }
 
+fn (mut s Screen) set_back_cluster(idx int, cluster string) {
+	if s.back_clusters[idx].len > 0 {
+		unsafe { s.back_clusters[idx].free() }
+	}
+	s.back_clusters[idx] = if cluster == '' { '' } else { cluster.clone() }
+}
+
+fn (mut s Screen) clear_orphaned_partner(x int, y int) {
+	idx := y * s.cfg.width + x
+	cur := s.back[idx]
+	blank := Cell{
+		rune_val: u32(` `)
+		width:    1
+	}
+	if cur.width == 0 && cur.rune_val == 0 && x > 0 {
+		left_idx := idx - 1
+		if s.back[left_idx].width == 2 {
+			s.back[left_idx] = blank
+			s.set_back_cluster(left_idx, '')
+		}
+	} else if cur.width == 2 && x + 1 < s.cfg.width {
+		right_idx := idx + 1
+		if s.back[right_idx].width == 0 && s.back[right_idx].rune_val == 0 {
+			s.back[right_idx] = blank
+			s.set_back_cluster(right_idx, '')
+		}
+	}
+}
+
 // set_cell writes cell into the back buffer at (x, y) (error-atomic on out-of-bounds).
 pub fn (mut s Screen) set_cell(x int, y int, cell Cell) ! {
-	_ = s
-	_ = x
-	_ = y
-	_ = cell
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.set_cell not implemented in phase 3 interface')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized screen')
+	}
+	if x < 0 || x >= s.cfg.width || y < 0 || y >= s.cfg.height {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'screen cell coordinates out of bounds')
+	}
+	s.clear_orphaned_partner(x, y)
+	idx := y * s.cfg.width + x
+	s.back[idx] = cell
+	s.set_back_cluster(idx, '')
 }
 
 // write_text writes a valid UTF-8 string across back-buffer cells starting at (x, y), respecting display width.
 pub fn (mut s Screen) write_text(x int, y int, content string, fg u8, bg u8, attrs u8) ! {
-	_ = s
-	_ = x
-	_ = y
-	_ = content
-	_ = fg
-	_ = bg
-	_ = attrs
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.write_text not implemented in phase 3 interface')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized screen')
+	}
+	if x < 0 || x >= s.cfg.width || y < 0 || y >= s.cfg.height {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'screen write_text coordinates out of bounds')
+	}
+	tv := text.view(content) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid utf-8 in screen write_text')
+	}
+	mut cur_x := x
+	for g in tv.graphemes() {
+		gw := grapheme_display_width(tv, g)
+		if gw == 0 {
+			continue
+		}
+		if cur_x + gw > s.cfg.width {
+			break
+		}
+		sub := tv.slice_bytes(g.start, g.end) or {
+			errors.destroy_error(err)
+			break
+		}
+		mut cp := u32(` `)
+		mut has_primary := false
+		mut cp_count := 0
+		for cps in sub.codepoints() {
+			cp_count++
+			if !has_primary && !is_zero_width_cp(cps.cp) {
+				cp = cps.cp
+				has_primary = true
+			}
+		}
+		s.clear_orphaned_partner(cur_x, y)
+		if gw == 2 && cur_x + 1 < s.cfg.width {
+			s.clear_orphaned_partner(cur_x + 1, y)
+		}
+		idx := y * s.cfg.width + cur_x
+		s.back[idx] = Cell{
+			rune_val: cp
+			width:    u8(gw)
+			fg:       fg
+			bg:       bg
+			attrs:    attrs
+		}
+		if cp_count > 1 {
+			s.set_back_cluster(idx, sub.as_str())
+		} else {
+			s.set_back_cluster(idx, '')
+		}
+		if gw == 2 && cur_x + 1 < s.cfg.width {
+			s.back[idx + 1] = Cell{
+				rune_val: 0
+				width:    0
+				fg:       fg
+				bg:       bg
+				attrs:    attrs
+			}
+			s.set_back_cluster(idx + 1, '')
+		}
+		cur_x += gw
+	}
 }
 
 // clear_back resets every cell in the back buffer to space with default attributes.
 pub fn (mut s Screen) clear_back() {
-	_ = s
+	if !s.initialized {
+		return
+	}
+	blank := Cell{
+		rune_val: u32(` `)
+		width:    1
+	}
+	for i := 0; i < s.back.len; i++ {
+		s.back[i] = blank
+		s.set_back_cluster(i, '')
+	}
+}
+
+fn append_utf8_cp(mut buf []u8, cp u32) {
+	if cp <= 0x7f {
+		buf << u8(cp)
+	} else if cp <= 0x7ff {
+		buf << u8(0xc0 | (cp >> 6))
+		buf << u8(0x80 | (cp & 0x3f))
+	} else if cp <= 0xffff {
+		buf << u8(0xe0 | (cp >> 12))
+		buf << u8(0x80 | ((cp >> 6) & 0x3f))
+		buf << u8(0x80 | (cp & 0x3f))
+	} else if cp <= 0x10ffff {
+		buf << u8(0xf0 | (cp >> 18))
+		buf << u8(0x80 | ((cp >> 12) & 0x3f))
+		buf << u8(0x80 | ((cp >> 6) & 0x3f))
+		buf << u8(0x80 | (cp & 0x3f))
+	} else {
+		buf << `?`
+	}
 }
 
 // draw_diff_into emits only cells differing between front and back into dst, then synchronizes front = back.
 // Error-atomic: leaves dst and front unchanged if dst is too small.
 pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
-	_ = s
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.draw_diff_into not implemented in phase 3 interface')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized screen')
+	}
+	mut changed := 0
+	for i := 0; i < s.back.len; i++ {
+		if s.front[i] != s.back[i] || s.front_clusters[i] != s.back_clusters[i] {
+			if s.back[i].width > 0 || s.back[i].rune_val != 0 {
+				changed++
+			}
+		}
+	}
+	if changed == 0 {
+		return DiffReport{
+			changed_cells: 0
+			bytes_written: 0
+			color_emitted: false
+		}
+	}
+	use_color := s.cfg.caps.effective_color() != .disabled
+	mut out := []u8{cap: 256}
+	unsafe {
+		out.flags.set(.noslices)
+	}
+	defer {
+		if out.cap > 0 {
+			unsafe { out.free() }
+		}
+	}
+	for y := 0; y < s.cfg.height; y++ {
+		for x := 0; x < s.cfg.width; x++ {
+			idx := y * s.cfg.width + x
+			if s.front[idx] == s.back[idx] && s.front_clusters[idx] == s.back_clusters[idx] {
+				continue
+			}
+			c := s.back[idx]
+			if c.width == 0 && c.rune_val == 0 {
+				continue
+			}
+			if use_color {
+				append_str_buf(mut out, '\x1b[')
+				append_u64_buf(mut out, u64(y + 1))
+				out << `;`
+				append_u64_buf(mut out, u64(x + 1))
+				append_str_buf(mut out, 'H\x1b[38;5;')
+				append_u64_buf(mut out, u64(c.fg))
+				append_str_buf(mut out, ';48;5;')
+				append_u64_buf(mut out, u64(c.bg))
+				out << `m`
+				if s.back_clusters[idx].len > 0 {
+					append_str_buf(mut out, s.back_clusters[idx])
+				} else {
+					append_utf8_cp(mut out, c.rune_val)
+				}
+				append_str_buf(mut out, '\x1b[0m')
+			} else {
+				append_u64_buf(mut out, u64(y))
+				out << `,`
+				append_u64_buf(mut out, u64(x))
+				out << `:`
+				if s.back_clusters[idx].len > 0 {
+					append_str_buf(mut out, s.back_clusters[idx])
+				} else {
+					append_utf8_cp(mut out, c.rune_val)
+				}
+				out << `\n`
+			}
+		}
+	}
+	if out.len > s.cfg.max_frame_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
+	}
+	if dst.len < out.len {
+		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for screen diff')
+	}
+	if out.len > 0 {
+		unsafe { vmemcpy(dst.data, out.data, out.len) }
+	}
+	for i := 0; i < s.back.len; i++ {
+		s.front[i] = s.back[i]
+		if s.front_clusters[i] != s.back_clusters[i] {
+			if s.front_clusters[i].len > 0 {
+				unsafe { s.front_clusters[i].free() }
+			}
+			s.front_clusters[i] = if s.back_clusters[i] == '' {
+				''
+			} else {
+				s.back_clusters[i].clone()
+			}
+		}
+	}
+	return DiffReport{
+		changed_cells: changed
+		bytes_written: out.len
+		color_emitted: use_color
+	}
 }
 
 // destroy frees front and back buffers idempotently under -gc none.
@@ -700,6 +1816,12 @@ pub fn (mut s Screen) destroy() {
 	}
 	if s.back.cap > 0 {
 		unsafe { s.back.free() }
+	}
+	if s.front_clusters.cap > 0 {
+		unsafe { s.front_clusters.free() }
+	}
+	if s.back_clusters.cap > 0 {
+		unsafe { s.back_clusters.free() }
 	}
 	s = Screen{}
 }
@@ -751,7 +1873,11 @@ mut:
 // new_progress constructs a rate-limited Progress indicator from validated ProgressConfig.
 pub fn new_progress(cfg ProgressConfig) !Progress {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.new_progress not implemented in phase 3 interface')
+	return Progress{
+		cfg:         cfg
+		label:       if cfg.label == '' { '' } else { cfg.label.clone() }
+		initialized: true
+	}
 }
 
 // is_valid reports whether p is initialized.
@@ -762,10 +1888,72 @@ pub fn (p &Progress) is_valid() bool {
 // update_into writes a progress update into dst if allowed by TerminalCaps and min_interval_ns.
 // Always silent (emitted == false, bytes_written == 0) in .json_machine or .non_tty modes.
 pub fn (mut p Progress) update_into(current u64, mut dst []u8) !ProgressOutcome {
-	_ = p
-	_ = current
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unavailable, 'terminal.update_into not implemented in phase 3 interface')
+	if !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized progress')
+	}
+	mut percent := u8(100)
+	if current < p.cfg.total {
+		if current <= max_u64 / u64(100) {
+			percent = u8((current * u64(100)) / p.cfg.total)
+		} else {
+			c_scaled := current >> 8
+			t_scaled := p.cfg.total >> 8
+			pct := (c_scaled * u64(100)) / t_scaled
+			percent = if pct >= u64(100) { u8(99) } else { u8(pct) }
+		}
+	}
+	if p.cfg.caps.output == .json_machine || p.cfg.caps.tty != .interactive_tty {
+		return ProgressOutcome{
+			emitted:       false
+			bytes_written: 0
+			percent:       percent
+		}
+	}
+	now := p.cfg.clock.now_mono_ns() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .unavailable, 'progress clock failed')
+	}
+	should_emit := !p.has_drawn || current >= p.cfg.total
+		|| (now >= p.last_draw_ns && now - p.last_draw_ns >= p.cfg.min_interval_ns)
+	if !should_emit {
+		return ProgressOutcome{
+			emitted:       false
+			bytes_written: 0
+			percent:       percent
+		}
+	}
+	mut out := []u8{cap: 64}
+	unsafe {
+		out.flags.set(.noslices)
+	}
+	defer {
+		if out.cap > 0 {
+			unsafe { out.free() }
+		}
+	}
+	out << `\r`
+	if p.label != '' {
+		append_str_buf(mut out, p.label)
+		out << ` `
+	}
+	append_u64_buf(mut out, u64(percent))
+	out << `%`
+	if current >= p.cfg.total {
+		out << `\n`
+	}
+	if dst.len < out.len {
+		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for progress')
+	}
+	if out.len > 0 {
+		unsafe { vmemcpy(dst.data, out.data, out.len) }
+	}
+	p.has_drawn = true
+	p.last_draw_ns = now
+	return ProgressOutcome{
+		emitted:       true
+		bytes_written: out.len
+		percent:       percent
+	}
 }
 
 // destroy frees the owned label idempotently under -gc none.

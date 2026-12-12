@@ -441,10 +441,127 @@ mut:
 	initialized      bool
 }
 
+fn count_graphemes(s string) i32 {
+	if s == '' {
+		return 0
+	}
+	tv := text.view(s) or {
+		errors.destroy_error(err)
+		return 0
+	}
+	mut it := tv.graphemes()
+	mut cnt := i32(0)
+	for {
+		_ = it.next() or { break }
+		cnt++
+	}
+	return cnt
+}
+
+fn clamp_size(raw i32, c SizeConstraint, avail i32) i32 {
+	mut s := raw
+	if c.min_value > 0 && s < c.min_value {
+		s = c.min_value
+	}
+	if c.max_value > 0 && s > c.max_value {
+		s = c.max_value
+	}
+	if s > avail {
+		s = avail
+	}
+	if s < 0 {
+		s = 0
+	}
+	return s
+}
+
+fn measure_node_axis(node StoredNode, is_width bool, avail i32, cell_w i32, cell_h i32) !i32 {
+	c := if is_width { node.width } else { node.height }
+	match c.mode {
+		.fixed {
+			return clamp_size(c.value, c, avail)
+		}
+		.fill {
+			return clamp_size(avail, c, avail)
+		}
+		.content {
+			pad2 := memory.checked_mul_u64(u64(node.padding), 2) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_layout_overflow, .limit_exceeded, 'padding overflow')
+			}
+			if is_width {
+				g := count_graphemes(node.text)
+				tw := memory.checked_mul_u64(u64(g), u64(cell_w)) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_layout_overflow, .limit_exceeded, 'text width overflow')
+				}
+				tot := memory.checked_add_u64(tw, pad2) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_layout_overflow, .limit_exceeded, 'content width overflow')
+				}
+				if tot > u64(max_i32) {
+					return errors.new_literal(err_layout_overflow, .limit_exceeded, 'content width exceeds i32')
+				}
+				return clamp_size(i32(tot), c, avail)
+			}
+			th := if node.text == '' { u64(0) } else { u64(cell_h) }
+			tot := memory.checked_add_u64(th, pad2) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_layout_overflow, .limit_exceeded, 'content height overflow')
+			}
+			if tot > u64(max_i32) {
+				return errors.new_literal(err_layout_overflow, .limit_exceeded, 'content height exceeds i32')
+			}
+			return clamp_size(i32(tot), c, avail)
+		}
+		else {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'unset size mode')
+		}
+	}
+}
+
+fn free_draw_cmds(mut cmds []DrawCmd) {
+	for i := 0; i < cmds.len; i++ {
+		if cmds[i].text_val.len > 0 {
+			unsafe { cmds[i].text_val.free() }
+		}
+	}
+	if cmds.cap > 0 {
+		unsafe { cmds.free() }
+	}
+}
+
+fn clone_draw_cmds(src []DrawCmd) []DrawCmd {
+	mut dst := []DrawCmd{cap: src.len}
+	unsafe { dst.flags.set(.noslices) }
+	for c in src {
+		dst << DrawCmd{
+			kind:     c.kind
+			node_id:  c.node_id
+			rect:     c.rect
+			role:     c.role
+			text_val: if c.text_val == '' { '' } else { c.text_val.clone() }
+		}
+	}
+	return dst
+}
+
+fn ensure_ui_event_instantiated() {
+	_ = state.Event[UiEvent]{}
+}
+
 // new_view constructs a bounded View from validated ViewConfig.
 pub fn new_view(cfg ViewConfig) !View {
+	ensure_ui_event_instantiated()
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.new_view not implemented in phase 3 interface')
+	mut nodes := []StoredNode{cap: cfg.max_nodes}
+	unsafe { nodes.flags.set(.noslices) }
+	return View{
+		cfg:         cfg
+		nodes:       nodes
+		rev:         1
+		initialized: true
+	}
 }
 
 // is_valid reports whether v is initialized.
@@ -469,23 +586,300 @@ pub fn (v &View) retained_hits() u64 {
 
 // add_node validates and inserts one NodeSpec into v (error-atomic).
 pub fn (mut v View) add_node(spec NodeSpec) ! {
-	_ = v
+	if !v.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized view')
+	}
 	spec.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.add_node not implemented in phase 3 interface')
+	if v.nodes.len >= v.cfg.max_nodes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ui node limit exceeded')
+	}
+	if spec.text.len > v.cfg.max_text_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ui node text exceeds max_text_bytes')
+	}
+	for n in v.nodes {
+		if n.id == spec.id {
+			return errors.new_literal(err_duplicate_node, .conflict, 'duplicate ui node id')
+		}
+	}
+	mut parent_idx := -1
+	if spec.parent_id == 0 {
+		for n in v.nodes {
+			if n.parent_idx == -1 {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'view already has a root node')
+			}
+		}
+	} else {
+		mut found := false
+		for i, n in v.nodes {
+			if n.id == spec.parent_id {
+				parent_idx = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.new_literal(err_not_found, .not_found, 'parent ui node not found')
+		}
+	}
+	text_copy := if spec.text == '' { '' } else { spec.text.clone() }
+	label_copy := if spec.a11y.label == '' { '' } else { spec.a11y.label.clone() }
+	v.nodes << StoredNode{
+		id:         spec.id
+		parent_id:  spec.parent_id
+		parent_idx: parent_idx
+		direction:  spec.direction
+		align:      spec.align
+		width:      spec.width
+		height:     spec.height
+		padding:    spec.padding
+		gap:        spec.gap
+		a11y_role:  spec.a11y.role
+		focusable:  spec.a11y.focusable
+		tab_index:  spec.a11y.tab_index
+		disabled:   spec.a11y.disabled
+		live:       spec.a11y.live_polite
+		text:       text_copy
+		label:      label_copy
+	}
+	v.rev++
+	v.has_cache = false
 }
 
 // compute_layout deterministically computes layout Rects for all nodes in v within viewport.
 pub fn (v &View) compute_layout(viewport Rect) !LayoutResult {
-	_ = v
+	if !v.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized view')
+	}
 	viewport.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.compute_layout not implemented in phase 3 interface')
+	n := v.nodes.len
+	mut entries := []LayoutEntry{cap: n}
+	unsafe { entries.flags.set(.noslices) }
+	mut ok := false
+	defer {
+		if !ok && entries.cap > 0 {
+			unsafe { entries.free() }
+		}
+	}
+	if n == 0 {
+		ok = true
+		return LayoutResult{
+			viewport:    viewport
+			revision:    v.rev
+			entries:     entries
+			initialized: true
+		}
+	}
+
+	mut rects := []Rect{len: n}
+	unsafe { rects.flags.set(.noslices) }
+	defer {
+		unsafe { rects.free() }
+	}
+
+	rw := measure_node_axis(v.nodes[0], true, viewport.width, v.cfg.glyph_cell_width,
+		v.cfg.glyph_cell_height)!
+	rh := measure_node_axis(v.nodes[0], false, viewport.height, v.cfg.glyph_cell_width,
+		v.cfg.glyph_cell_height)!
+	rects[0] = Rect{
+		x:      viewport.x
+		y:      viewport.y
+		width:  rw
+		height: rh
+	}
+	rects[0].validate()!
+
+	mut children := []int{cap: n}
+	unsafe { children.flags.set(.noslices) }
+	defer {
+		unsafe { children.free() }
+	}
+
+	for p_idx := 0; p_idx < n; p_idx++ {
+		children.clear()
+		for c_idx := p_idx + 1; c_idx < n; c_idx++ {
+			if v.nodes[c_idx].parent_idx == p_idx {
+				children << c_idx
+			}
+		}
+		if children.len == 0 {
+			continue
+		}
+		p_rect := rects[p_idx]
+		p_node := v.nodes[p_idx]
+		pad2 := i64(p_node.padding) * 2
+		if i64(p_rect.width) < pad2 || i64(p_rect.height) < pad2 {
+			return errors.new_literal(err_layout_overflow, .limit_exceeded, 'parent padding exceeds parent dimensions')
+		}
+		inner_x := p_rect.x + p_node.padding
+		inner_y := p_rect.y + p_node.padding
+		inner_w := p_rect.width - p_node.padding * 2
+		inner_h := p_rect.height - p_node.padding * 2
+		inner_rect := Rect{
+			x:      inner_x
+			y:      inner_y
+			width:  inner_w
+			height: inner_h
+		}
+
+		is_row := p_node.direction == .row
+		main_avail := if is_row { inner_w } else { inner_h }
+		cross_avail := if is_row { inner_h } else { inner_w }
+		total_gap := i64(p_node.gap) * i64(children.len - 1)
+
+		mut used_main := i64(0)
+		mut fill_cnt := 0
+		for c_idx in children {
+			c_node := v.nodes[c_idx]
+			main_c := if is_row { c_node.width } else { c_node.height }
+			if main_c.mode == .fill {
+				fill_cnt++
+			} else {
+				sz := measure_node_axis(c_node, is_row, main_avail, v.cfg.glyph_cell_width,
+					v.cfg.glyph_cell_height)!
+				used_main += i64(sz)
+			}
+		}
+		rem_main := i64(main_avail) - used_main - total_gap
+		rem_pos := if rem_main > 0 { rem_main } else { i64(0) }
+		fill_share := if fill_cnt > 0 { i32(rem_pos / i64(fill_cnt)) } else { i32(0) }
+		fill_rem := if fill_cnt > 0 { i32(rem_pos % i64(fill_cnt)) } else { i32(0) }
+
+		mut cursor := i64(if is_row { inner_x } else { inner_y })
+		mut fill_seen := 0
+		for c_idx in children {
+			c_node := v.nodes[c_idx]
+			main_c := if is_row { c_node.width } else { c_node.height }
+			cross_c := if is_row { c_node.height } else { c_node.width }
+			mut main_sz := i32(0)
+			if main_c.mode == .fill {
+				extra := if fill_seen == fill_cnt - 1 { fill_rem } else { i32(0) }
+				fill_seen++
+				main_sz = clamp_size(fill_share + extra, main_c, main_avail)
+			} else {
+				main_sz = measure_node_axis(c_node, is_row, main_avail, v.cfg.glyph_cell_width,
+					v.cfg.glyph_cell_height)!
+			}
+			mut cross_sz := i32(0)
+			if cross_c.mode == .fill || p_node.align == .stretch {
+				cross_sz = clamp_size(cross_avail, cross_c, cross_avail)
+			} else {
+				cross_sz = measure_node_axis(c_node, !is_row, cross_avail, v.cfg.glyph_cell_width,
+					v.cfg.glyph_cell_height)!
+			}
+			cross_start := i64(if is_row { inner_y } else { inner_x })
+			mut cross_pos := cross_start
+			match p_node.align {
+				.center { cross_pos = cross_start + i64(cross_avail - cross_sz) / 2 }
+				.end { cross_pos = cross_start + i64(cross_avail - cross_sz) }
+				else { cross_pos = cross_start }
+			}
+			if cursor < i64(min_i32) || cursor > i64(max_i32) || cross_pos < i64(min_i32)
+				|| cross_pos > i64(max_i32) {
+				return errors.new_literal(err_layout_overflow, .limit_exceeded, 'child position overflows i32')
+			}
+			cr := if is_row {
+				Rect{
+					x:      i32(cursor)
+					y:      i32(cross_pos)
+					width:  main_sz
+					height: cross_sz
+				}
+			} else {
+				Rect{
+					x:      i32(cross_pos)
+					y:      i32(cursor)
+					width:  cross_sz
+					height: main_sz
+				}
+			}
+			cr.validate()!
+			if !inner_rect.contains_rect(cr) {
+				return errors.new_literal(err_layout_overflow, .limit_exceeded, 'child layout overflows parent inner bounds')
+			}
+			rects[c_idx] = cr
+			cursor += i64(main_sz) + i64(p_node.gap)
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		entries << LayoutEntry{
+			node_id: v.nodes[i].id
+			rect:    rects[i]
+		}
+	}
+	ok = true
+	return LayoutResult{
+		viewport:    viewport
+		revision:    v.rev
+		entries:     entries
+		initialized: true
+	}
 }
 
 // render produces a deterministic RenderList for viewport, reusing retained cache when enabled and unchanged.
 pub fn (mut v View) render(viewport Rect) !RenderList {
-	_ = v
+	if !v.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized view')
+	}
 	viewport.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.render not implemented in phase 3 interface')
+	if v.cfg.render_mode == .retained && v.has_cache && v.cached_rev == v.rev
+		&& v.cached_viewport == viewport {
+		v.retained_hit_cnt++
+		cloned := clone_draw_cmds(v.cached_cmds)
+		return RenderList{
+			revision:      v.rev
+			viewport:      viewport
+			from_retained: true
+			cmds:          cloned
+			initialized:   true
+		}
+	}
+
+	mut layout := v.compute_layout(viewport)!
+	defer {
+		layout.destroy()
+	}
+	mut cmds := []DrawCmd{cap: v.nodes.len * 3}
+	unsafe { cmds.flags.set(.noslices) }
+	for i := 0; i < v.nodes.len; i++ {
+		n := v.nodes[i]
+		r := layout.entries[i].rect
+		cmds << DrawCmd{
+			kind:    .fill_rect
+			node_id: n.id
+			rect:    r
+			role:    n.a11y_role
+		}
+		cmds << DrawCmd{
+			kind:    .draw_border
+			node_id: n.id
+			rect:    r
+			role:    n.a11y_role
+		}
+		if n.text != '' {
+			cmds << DrawCmd{
+				kind:     .draw_text
+				node_id:  n.id
+				rect:     r
+				role:     n.a11y_role
+				text_val: n.text.clone()
+			}
+		}
+	}
+	if v.cfg.render_mode == .retained {
+		free_draw_cmds(mut v.cached_cmds)
+		v.cached_cmds = clone_draw_cmds(cmds)
+		v.cached_rev = v.rev
+		v.cached_viewport = viewport
+		v.has_cache = true
+	}
+	return RenderList{
+		revision:      v.rev
+		viewport:      viewport
+		from_retained: false
+		cmds:          cmds
+		initialized:   true
+	}
 }
 
 // destroy frees all nodes and cached draw commands idempotently under -gc none.
@@ -528,8 +922,48 @@ mut:
 
 // new_focus_manager builds a sorted keyboard focus order from enabled focusable nodes in v.
 pub fn new_focus_manager(v &View) !FocusManager {
-	_ = v
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.new_focus_manager not implemented in phase 3 interface')
+	if !v.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized view')
+	}
+	mut idxs := []int{cap: v.nodes.len}
+	unsafe { idxs.flags.set(.noslices) }
+	defer {
+		unsafe { idxs.free() }
+	}
+	for i := 0; i < v.nodes.len; i++ {
+		n := v.nodes[i]
+		if n.focusable && !n.disabled {
+			idxs << i
+		}
+	}
+	// Stable insertion sort by (tab_index, insertion_order).
+	for i := 1; i < idxs.len; i++ {
+		key := idxs[i]
+		key_tab := v.nodes[key].tab_index
+		mut j := i - 1
+		for j >= 0 {
+			cur := idxs[j]
+			cur_tab := v.nodes[cur].tab_index
+			if cur_tab > key_tab || (cur_tab == key_tab && cur > key) {
+				idxs[j + 1] = cur
+				j--
+			} else {
+				break
+			}
+		}
+		idxs[j + 1] = key
+	}
+	mut order := []u32{cap: idxs.len}
+	unsafe { order.flags.set(.noslices) }
+	for idx in idxs {
+		order << v.nodes[idx].id
+	}
+	return FocusManager{
+		order:       order
+		cur_index:   -1
+		has_focus:   false
+		initialized: true
+	}
 }
 
 // is_valid reports whether fm is initialized.
@@ -552,21 +986,45 @@ pub fn (fm &FocusManager) focused_id() ?u32 {
 
 // focus_next advances focus to the next enabled focusable node (wrapping around), or returns none if empty.
 pub fn (mut fm FocusManager) focus_next() ?u32 {
-	_ = fm
-	return none
+	if !fm.initialized || fm.order.len == 0 {
+		return none
+	}
+	if !fm.has_focus {
+		fm.cur_index = 0
+		fm.has_focus = true
+	} else {
+		fm.cur_index = (fm.cur_index + 1) % fm.order.len
+	}
+	return fm.order[fm.cur_index]
 }
 
 // focus_prev moves focus to the previous enabled focusable node (wrapping around), or returns none if empty.
 pub fn (mut fm FocusManager) focus_prev() ?u32 {
-	_ = fm
-	return none
+	if !fm.initialized || fm.order.len == 0 {
+		return none
+	}
+	if !fm.has_focus {
+		fm.cur_index = fm.order.len - 1
+		fm.has_focus = true
+	} else {
+		fm.cur_index = (fm.cur_index - 1 + fm.order.len) % fm.order.len
+	}
+	return fm.order[fm.cur_index]
 }
 
 // set_focus explicitly focuses node_id, failing closed with err_not_found if absent or disabled.
 pub fn (mut fm FocusManager) set_focus(node_id u32) ! {
-	_ = fm
-	_ = node_id
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.set_focus not implemented in phase 3 interface')
+	if !fm.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized focus manager')
+	}
+	for i, id in fm.order {
+		if id == node_id {
+			fm.cur_index = i
+			fm.has_focus = true
+			return
+		}
+	}
+	return errors.new_literal(err_not_found, .not_found, 'focusable node not found')
 }
 
 // destroy releases the traversal slice idempotently under -gc none.
@@ -646,19 +1104,53 @@ mut:
 	adapter     WindowAdapterRef
 	owner_tid   u64
 	closed      bool
+	closing     bool
 	initialized bool
+}
+
+fn check_window_affinity(w &Window) ! {
+	if !w.initialized || w.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized window')
+	}
+	tid := w.adapter.thread_id_fn(w.adapter.self)
+	if tid != w.owner_tid {
+		return errors.new_literal(err_thread_affinity, .conflict, 'window called from wrong ui thread')
+	}
 }
 
 // open_window opens a Window bound to the current UI thread ID reported by adapter.thread_id_fn.
 pub fn open_window(cfg WindowConfig, adapter WindowAdapterRef) !Window {
+	ensure_ui_event_instantiated()
 	cfg.validate()!
 	adapter.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.open_window not implemented in phase 3 interface')
+	tid := adapter.thread_id_fn(adapter.self)
+	if tid == 0 {
+		return errors.new_literal(err_adapter_unavailable, .unavailable, 'window adapter returned zero thread id')
+	}
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	return Window{
+		mtx:         mtx
+		title:       cfg.title.clone()
+		viewport:    cfg.viewport
+		adapter:     adapter
+		owner_tid:   tid
+		closed:      false
+		closing:     false
+		initialized: true
+	}
 }
 
 // is_valid reports whether w is initialized and open.
 pub fn (w &Window) is_valid() bool {
-	return w.initialized && !w.closed && w.mtx != unsafe { nil }
+	if !w.initialized || w.mtx == unsafe { nil } {
+		return false
+	}
+	mut m := w.mtx
+	m.lock()
+	ok := !w.closed && !w.closing
+	m.unlock()
+	return ok
 }
 
 // has_builtin_native_backend reports whether app.ui bundles an OS windowing backend (always false).
@@ -682,22 +1174,69 @@ pub fn (w &Window) health_status() app.HealthStatus {
 
 // poll_event polls one event from the backend after verifying UI thread affinity and ctx.
 pub fn (mut w Window) poll_event(mut ctx bctx.Context) !(UiEvent, bool) {
-	_ = w
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.poll_event not implemented in phase 3 interface')
+	check_window_affinity(&w)!
+	mut m := w.mtx
+	m.lock()
+	is_closed := w.closed || w.closing
+	m.unlock()
+	if is_closed {
+		return errors.new_literal(err_closed, .closed, 'window is closed')
+	}
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_canceled, .canceled, 'context canceled')
+	}
+	mut ev := &UiEvent{}
+	defer {
+		unsafe { free(ev) }
+	}
+	has_ev := w.adapter.poll_fn(w.adapter.self, mut ctx, mut *ev)!
+	if has_ev {
+		ev.validate()!
+	}
+	return *ev, has_ev
 }
 
 // present submits a validated RenderList to the backend after verifying UI thread affinity.
 pub fn (mut w Window) present(frame &RenderList) ! {
-	_ = w
-	_ = frame
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.present not implemented in phase 3 interface')
+	check_window_affinity(&w)!
+	mut m := w.mtx
+	m.lock()
+	is_closed := w.closed || w.closing
+	m.unlock()
+	if is_closed {
+		return errors.new_literal(err_closed, .closed, 'window is closed')
+	}
+	if !frame.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized render list')
+	}
+	w.adapter.present_fn(w.adapter.self, frame)!
 }
 
 // close shuts down the backend window after verifying UI thread affinity.
 pub fn (mut w Window) close() ! {
-	_ = w
-	return errors.new_literal(err_uninitialized, .unavailable, 'ui.close not implemented in phase 3 interface')
+	check_window_affinity(&w)!
+	mut m := w.mtx
+	m.lock()
+	if w.closed || w.closing {
+		m.unlock()
+		return errors.new_literal(err_closed, .closed, 'window is closed')
+	}
+	w.closing = true
+	m.unlock()
+	w.adapter.close_fn(w.adapter.self) or {
+		m.lock()
+		w.closing = false
+		m.unlock()
+		return err
+	}
+	m.lock()
+	w.closed = true
+	w.closing = false
+	m.unlock()
 }
 
 // destroy releases owned resources idempotently under -gc none.

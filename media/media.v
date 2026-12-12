@@ -253,11 +253,24 @@ mut:
 
 // new_frame validates spec, timestamps, and exact data length, copying data into an owned Frame.
 pub fn new_frame(spec FrameSpec, pts i64, duration i64, data []u8) !Frame {
-	_ = spec.expected_bytes()!
-	_ = pts
-	_ = duration
-	_ = data
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.new_frame not implemented in phase 3 interface')
+	expected := spec.expected_bytes()!
+	if pts < 0 || duration < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'negative frame pts or duration')
+	}
+	if u64(data.len) != expected {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'frame data length does not match spec')
+	}
+	mut owned := []u8{len: data.len, cap: data.len}
+	if data.len > 0 {
+		unsafe { vmemcpy(owned.data, data.data, data.len) }
+	}
+	return Frame{
+		spec:        spec
+		pts:         pts
+		duration:    duration
+		data:        owned
+		initialized: true
+	}
 }
 
 // is_valid reports whether f is initialized.
@@ -277,15 +290,34 @@ pub fn (f &Frame) data_view() []u8 {
 
 // copy_into copies the frame pixel bytes into dst (error-atomic if dst.len < byte_len).
 pub fn (f &Frame) copy_into(mut dst []u8) !int {
-	_ = f
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.Frame.copy_into not implemented in phase 3 interface')
+	if !f.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frame')
+	}
+	if dst.len < f.data.len {
+		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer smaller than frame byte length')
+	}
+	if f.data.len > 0 {
+		unsafe { vmemcpy(dst.data, f.data.data, f.data.len) }
+	}
+	return f.data.len
 }
 
 // clone returns an independent deep-cloned Frame owned by the caller.
 pub fn (f &Frame) clone() !Frame {
-	_ = f
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.Frame.clone not implemented in phase 3 interface')
+	if !f.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frame')
+	}
+	mut owned := []u8{len: f.data.len, cap: f.data.len}
+	if f.data.len > 0 {
+		unsafe { vmemcpy(owned.data, f.data.data, f.data.len) }
+	}
+	return Frame{
+		spec:        f.spec
+		pts:         f.pts
+		duration:    f.duration
+		data:        owned
+		initialized: true
+	}
 }
 
 // destroy frees the owned pixel buffer idempotently under -gc none.
@@ -358,17 +390,55 @@ mut:
 // new_audio_f32 constructs an owned pcm_f32 AudioBuffer after validating spec and sample alignment.
 pub fn new_audio_f32(spec AudioSpec, pts_samples i64, samples []f32) !AudioBuffer {
 	spec.validate()!
-	_ = pts_samples
-	_ = samples
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.new_audio_f32 not implemented in phase 3 interface')
+	if spec.format != .pcm_f32 {
+		return errors.new_literal(err_invalid_format, .invalid_input, 'audio spec format is not pcm_f32')
+	}
+	if pts_samples < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'negative audio pts_samples')
+	}
+	if samples.len % int(spec.channels) != 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'audio sample count not divisible by channels')
+	}
+	if u64(samples.len) > spec.max_samples {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'audio sample count exceeds max_samples')
+	}
+	mut owned := []f32{len: samples.len, cap: samples.len}
+	if samples.len > 0 {
+		unsafe { vmemcpy(owned.data, samples.data, samples.len * int(sizeof(f32))) }
+	}
+	return AudioBuffer{
+		spec:        spec
+		pts_samples: pts_samples
+		f32_data:    owned
+		initialized: true
+	}
 }
 
 // new_audio_i16 constructs an owned pcm_i16 AudioBuffer after validating spec and sample alignment.
 pub fn new_audio_i16(spec AudioSpec, pts_samples i64, samples []i16) !AudioBuffer {
 	spec.validate()!
-	_ = pts_samples
-	_ = samples
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.new_audio_i16 not implemented in phase 3 interface')
+	if spec.format != .pcm_i16 {
+		return errors.new_literal(err_invalid_format, .invalid_input, 'audio spec format is not pcm_i16')
+	}
+	if pts_samples < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'negative audio pts_samples')
+	}
+	if samples.len % int(spec.channels) != 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'audio sample count not divisible by channels')
+	}
+	if u64(samples.len) > spec.max_samples {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'audio sample count exceeds max_samples')
+	}
+	mut owned := []i16{len: samples.len, cap: samples.len}
+	if samples.len > 0 {
+		unsafe { vmemcpy(owned.data, samples.data, samples.len * int(sizeof(i16))) }
+	}
+	return AudioBuffer{
+		spec:        spec
+		pts_samples: pts_samples
+		i16_data:    owned
+		initialized: true
+	}
 }
 
 // is_valid reports whether a is initialized.
@@ -402,17 +472,262 @@ pub fn (a &AudioBuffer) i16_view() []i16 {
 	return a.i16_data
 }
 
+fn scale_pts_ratio(pts i64, num_in u32, den_in u32) !i64 {
+	if pts < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'negative pts')
+	}
+	if pts == 0 {
+		return 0
+	}
+	if num_in == 0 || den_in == 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'zero rate in pts scaling')
+	}
+	g := gcd_u64(u64(num_in), u64(den_in))
+	num := u64(num_in) / g
+	den := u64(den_in) / g
+	p := u64(pts)
+	q := p / den
+	r := p % den
+	hi := memory.checked_mul_u64(q, num) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .limit_exceeded, 'resample pts overflow')
+	}
+	mut lo := u64(0)
+	if r != 0 {
+		if r_mul := memory.checked_mul_u64(r, num) {
+			lo = r_mul / den
+		} else {
+			errors.destroy_error(err)
+			q_num := num / den
+			r_num := num % den
+			t1 := memory.checked_mul_u64(r, q_num) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .limit_exceeded, 'resample pts overflow')
+			}
+			t2 := memory.checked_mul_u64(r, r_num) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .limit_exceeded, 'resample pts overflow')
+			}
+			lo = memory.checked_add_u64(t1, t2 / den) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .limit_exceeded, 'resample pts overflow')
+			}
+		}
+	}
+	res := memory.checked_add_u64(hi, lo) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .limit_exceeded, 'resample pts overflow')
+	}
+	if res > u64(max_i64) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'resample pts exceeds i64')
+	}
+	return i64(res)
+}
+
 // resample performs deterministic windowed-sinc polyphase FIR resampling into a newly owned AudioBuffer.
 pub fn (a &AudioBuffer) resample(cfg ResampleConfig) !AudioBuffer {
-	_ = a
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized audio buffer')
+	}
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.AudioBuffer.resample not implemented in phase 3 interface')
+	if a.spec.format == .pcm_f32 && cfg.nan_policy == .reject {
+		for s in a.f32_data {
+			if math.is_nan(f64(s)) || math.is_inf(f64(s), 0) {
+				return errors.new_literal(err_non_finite, .invalid_input, 'non-finite audio sample')
+			}
+		}
+	}
+	in_frames := a.frame_count()
+	out_frames_u64 := if in_frames == 0 {
+		u64(0)
+	} else {
+		prod := memory.checked_mul_u64(u64(in_frames), u64(cfg.target_rate)) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .limit_exceeded, 'resample frame count overflow')
+		}
+		num := memory.checked_add_u64(prod, u64(a.spec.sample_rate) - 1) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .limit_exceeded, 'resample frame count overflow')
+		}
+		num / u64(a.spec.sample_rate)
+	}
+	if out_frames_u64 > u64(max_i32) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resampled frame count exceeds i32')
+	}
+	out_frames := int(out_frames_u64)
+	out_samples_u64 := memory.checked_mul_u64(out_frames_u64, u64(a.spec.channels)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .limit_exceeded, 'resample sample count overflow')
+	}
+	if out_samples_u64 > cfg.max_output_samples || out_samples_u64 > u64(max_i32) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resampled sample count exceeds max_output_samples')
+	}
+	out_samples := int(out_samples_u64)
+	out_pts := scale_pts_ratio(a.pts_samples, cfg.target_rate, a.spec.sample_rate)!
+	out_spec := AudioSpec{
+		sample_rate: cfg.target_rate
+		channels:    a.spec.channels
+		format:      a.spec.format
+		max_samples: cfg.max_output_samples
+	}
+	if out_frames == 0 {
+		return AudioBuffer{
+			spec:        out_spec
+			pts_samples: out_pts
+			initialized: true
+		}
+	}
+	ch := int(a.spec.channels)
+	scale := f64(a.spec.sample_rate) / f64(cfg.target_rate)
+	fc := cfg.cutoff_ratio * (if cfg.target_rate < a.spec.sample_rate {
+		f64(cfg.target_rate) / f64(a.spec.sample_rate)
+	} else {
+		1.0
+	})
+	half := cfg.taps / 2
+	mut acc := []f64{len: ch, cap: ch}
+	defer {
+		unsafe { acc.free() }
+	}
+	if a.spec.format == .pcm_f32 {
+		mut out_f32 := []f32{len: out_samples, cap: out_samples}
+		for o := 0; o < out_frames; o++ {
+			for c := 0; c < ch; c++ {
+				acc[c] = 0.0
+			}
+			src_pos := f64(o) * scale
+			center := int(math.floor(src_pos))
+			mut weight_sum := 0.0
+			for k := center - half + 1; k <= center + half; k++ {
+				d := f64(k) - src_pos
+				if math.abs(d) >= f64(half) {
+					continue
+				}
+				w := 0.5 * (1.0 + math.cos(math.pi * d / f64(half)))
+				s := if math.abs(d) < 1e-12 {
+					1.0
+				} else {
+					math.sin(math.pi * fc * d) / (math.pi * fc * d)
+				}
+				weight := w * s
+				weight_sum += weight
+				idx := if k < 0 {
+					0
+				} else if k >= in_frames {
+					in_frames - 1
+				} else {
+					k
+				}
+				base := idx * ch
+				for c := 0; c < ch; c++ {
+					acc[c] += f64(a.f32_data[base + c]) * weight
+				}
+			}
+			out_base := o * ch
+			if weight_sum != 0.0 {
+				for c := 0; c < ch; c++ {
+					v := f32(acc[c] / weight_sum)
+					if cfg.nan_policy == .reject
+						&& (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
+						unsafe { out_f32.free() }
+						return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
+					}
+					out_f32[out_base + c] = v
+				}
+			}
+		}
+		return AudioBuffer{
+			spec:        out_spec
+			pts_samples: out_pts
+			f32_data:    out_f32
+			initialized: true
+		}
+	}
+	mut out_i16 := []i16{len: out_samples, cap: out_samples}
+	for o := 0; o < out_frames; o++ {
+		for c := 0; c < ch; c++ {
+			acc[c] = 0.0
+		}
+		src_pos := f64(o) * scale
+		center := int(math.floor(src_pos))
+		mut weight_sum := 0.0
+		for k := center - half + 1; k <= center + half; k++ {
+			d := f64(k) - src_pos
+			if math.abs(d) >= f64(half) {
+				continue
+			}
+			w := 0.5 * (1.0 + math.cos(math.pi * d / f64(half)))
+			s := if math.abs(d) < 1e-12 {
+				1.0
+			} else {
+				math.sin(math.pi * fc * d) / (math.pi * fc * d)
+			}
+			weight := w * s
+			weight_sum += weight
+			idx := if k < 0 {
+				0
+			} else if k >= in_frames {
+				in_frames - 1
+			} else {
+				k
+			}
+			base := idx * ch
+			for c := 0; c < ch; c++ {
+				acc[c] += f64(a.i16_data[base + c]) * weight
+			}
+		}
+		out_base := o * ch
+		if weight_sum != 0.0 {
+			for c := 0; c < ch; c++ {
+				val := math.round(acc[c] / weight_sum)
+				if val >= 32767.0 {
+					out_i16[out_base + c] = i16(32767)
+				} else if val <= -32768.0 {
+					out_i16[out_base + c] = i16(-32768)
+				} else {
+					out_i16[out_base + c] = i16(val)
+				}
+			}
+		}
+	}
+	return AudioBuffer{
+		spec:        out_spec
+		pts_samples: out_pts
+		i16_data:    out_i16
+		initialized: true
+	}
 }
 
 // clone returns an independent deep-cloned AudioBuffer owned by the caller.
 pub fn (a &AudioBuffer) clone() !AudioBuffer {
-	_ = a
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.AudioBuffer.clone not implemented in phase 3 interface')
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized audio buffer')
+	}
+	if a.spec.format == .pcm_f32 {
+		mut owned := []f32{len: a.f32_data.len, cap: a.f32_data.len}
+		if a.f32_data.len > 0 {
+			unsafe { vmemcpy(owned.data, a.f32_data.data, a.f32_data.len * int(sizeof(f32))) }
+		}
+		return AudioBuffer{
+			spec:        a.spec
+			pts_samples: a.pts_samples
+			f32_data:    owned
+			initialized: true
+		}
+	}
+	if a.spec.format == .pcm_i16 {
+		mut owned := []i16{len: a.i16_data.len, cap: a.i16_data.len}
+		if a.i16_data.len > 0 {
+			unsafe { vmemcpy(owned.data, a.i16_data.data, a.i16_data.len * int(sizeof(i16))) }
+		}
+		return AudioBuffer{
+			spec:        a.spec
+			pts_samples: a.pts_samples
+			i16_data:    owned
+			initialized: true
+		}
+	}
+	return errors.new_literal(err_invalid_format, .invalid_input, 'unset audio sample format')
 }
 
 // destroy frees owned audio sample buffers idempotently under -gc none.
@@ -488,15 +803,44 @@ mut:
 	adapter     DecoderAdapterRef
 	flushed     bool
 	closed      bool
+	in_flight   bool
 	frames_read u64
 	initialized bool
+}
+
+fn license_allowed(allowed []CodecLicenseClass, target CodecLicenseClass) bool {
+	for lic in allowed {
+		if lic == target {
+			return true
+		}
+	}
+	return false
 }
 
 // open_decoder validates policy and adapter, enforcing CodecPolicy.allowed_licenses fail-closed.
 pub fn open_decoder(policy CodecPolicy, adapter DecoderAdapterRef) !Decoder {
 	policy.validate()!
 	adapter.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.open_decoder not implemented in phase 3 interface')
+	if !license_allowed(policy.allowed_licenses, adapter.license) {
+		return errors.new_literal(err_license_denied, .conflict, 'decoder adapter license denied by policy')
+	}
+	mut allowed := []CodecLicenseClass{len: policy.allowed_licenses.len, cap: policy.allowed_licenses.len}
+	for i := 0; i < policy.allowed_licenses.len; i++ {
+		allowed[i] = policy.allowed_licenses[i]
+	}
+	return Decoder{
+		policy:      CodecPolicy{
+			allowed_licenses:       allowed
+			require_explicit_flush: policy.require_explicit_flush
+			max_frame_bytes:        policy.max_frame_bytes
+		}
+		allowed:     allowed
+		adapter:     adapter
+		flushed:     true
+		closed:      false
+		frames_read: 0
+		initialized: true
+	}
 }
 
 // is_valid reports whether d is initialized and open.
@@ -517,22 +861,99 @@ pub fn (d &Decoder) has_builtin_ffmpeg() bool {
 
 // next decodes the next Frame or returns (Frame{}, false) on clean EOF.
 pub fn (mut d Decoder) next(mut ctx bctx.Context) !(Frame, bool) {
-	_ = d
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.Decoder.next not implemented in phase 3 interface')
+	if !d.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized decoder')
+	}
+	if d.closed {
+		return errors.new_literal(err_closed, .closed, 'decoder is closed')
+	}
+	if d.in_flight {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reentrant decoder call')
+	}
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_canceled, .canceled, 'decoder next canceled')
+	}
+	d.in_flight = true
+	defer {
+		d.in_flight = false
+	}
+	mut frame := &Frame{}
+	defer {
+		unsafe { free(frame) }
+	}
+	has_frame := d.adapter.next_fn(d.adapter.self, mut ctx, mut frame) or {
+		frame.destroy()
+		return err
+	}
+	if !has_frame {
+		frame.destroy()
+		return Frame{}, false
+	}
+	if !frame.is_valid() {
+		frame.destroy()
+		return errors.new_literal(err_invalid_input, .invalid_input, 'decoder adapter returned invalid frame')
+	}
+	if u64(frame.byte_len()) > d.policy.max_frame_bytes {
+		frame.destroy()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded frame exceeds max_frame_bytes')
+	}
+	d.flushed = false
+	d.frames_read++
+	out := *frame
+	return out, true
 }
 
 // flush explicitly flushes buffered decoder state before close().
 pub fn (mut d Decoder) flush(mut ctx bctx.Context) !int {
-	_ = d
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.Decoder.flush not implemented in phase 3 interface')
+	if !d.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized decoder')
+	}
+	if d.closed {
+		return errors.new_literal(err_closed, .closed, 'decoder is closed')
+	}
+	if d.in_flight {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reentrant decoder call')
+	}
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_canceled, .canceled, 'decoder flush canceled')
+	}
+	d.in_flight = true
+	defer {
+		d.in_flight = false
+	}
+	n := d.adapter.flush_fn(d.adapter.self, mut ctx)!
+	d.flushed = true
+	return n
 }
 
 // close terminates the decoder; fails with err_not_flushed if require_explicit_flush and unflushed.
 pub fn (mut d Decoder) close() ! {
-	_ = d
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.Decoder.close not implemented in phase 3 interface')
+	if !d.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized decoder')
+	}
+	if d.closed {
+		return errors.new_literal(err_closed, .closed, 'decoder is closed')
+	}
+	if d.in_flight {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reentrant decoder call')
+	}
+	if d.policy.require_explicit_flush && !d.flushed {
+		return errors.new_literal(err_not_flushed, .conflict, 'decoder must be explicitly flushed before close')
+	}
+	d.in_flight = true
+	defer {
+		d.in_flight = false
+	}
+	d.adapter.close_fn(d.adapter.self)!
+	d.closed = true
 }
 
 // destroy frees owned decoder state idempotently under -gc none.
@@ -588,6 +1009,7 @@ mut:
 	written_count u64
 	flushed       bool
 	closed        bool
+	in_flight     bool
 	initialized   bool
 }
 
@@ -596,7 +1018,29 @@ pub fn open_encoder(policy CodecPolicy, spec FrameSpec, adapter EncoderAdapterRe
 	policy.validate()!
 	spec.validate()!
 	adapter.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.open_encoder not implemented in phase 3 interface')
+	if !license_allowed(policy.allowed_licenses, adapter.license) {
+		return errors.new_literal(err_license_denied, .conflict, 'encoder adapter license denied by policy')
+	}
+	mut allowed := []CodecLicenseClass{len: policy.allowed_licenses.len, cap: policy.allowed_licenses.len}
+	for i := 0; i < policy.allowed_licenses.len; i++ {
+		allowed[i] = policy.allowed_licenses[i]
+	}
+	return Encoder{
+		policy:        CodecPolicy{
+			allowed_licenses:       allowed
+			require_explicit_flush: policy.require_explicit_flush
+			max_frame_bytes:        policy.max_frame_bytes
+		}
+		allowed:       allowed
+		spec:          spec
+		adapter:       adapter
+		has_pts:       false
+		last_pts_val:  0
+		written_count: 0
+		flushed:       true
+		closed:        false
+		initialized:   true
+	}
 }
 
 // is_valid reports whether e is initialized and open.
@@ -620,23 +1064,92 @@ pub fn (e &Encoder) last_pts() ?i64 {
 // write verifies frame.spec and strictly monotonic PTS (frame.pts > last_pts) before invoking the adapter.
 // Error-atomic on non-monotonic PTS or format mismatch.
 pub fn (mut e Encoder) write(mut ctx bctx.Context, frame &Frame) ! {
-	_ = e
-	_ = ctx
-	_ = frame
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.Encoder.write not implemented in phase 3 interface')
+	if !e.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized encoder')
+	}
+	if e.closed {
+		return errors.new_literal(err_closed, .closed, 'encoder is closed')
+	}
+	if e.in_flight {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reentrant encoder call')
+	}
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_canceled, .canceled, 'encoder write canceled')
+	}
+	if !frame.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frame')
+	}
+	if frame.spec != e.spec {
+		return errors.new_literal(err_invalid_format, .invalid_input, 'frame spec does not match encoder spec')
+	}
+	if u64(frame.byte_len()) > e.policy.max_frame_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frame exceeds encoder max_frame_bytes')
+	}
+	if e.has_pts && frame.pts <= e.last_pts_val {
+		return errors.new_literal(err_non_monotonic_pts, .conflict, 'encoder frame pts must be strictly monotonic')
+	}
+	e.in_flight = true
+	defer {
+		e.in_flight = false
+	}
+	e.adapter.write_fn(e.adapter.self, mut ctx, frame)!
+	e.has_pts = true
+	e.last_pts_val = frame.pts
+	e.written_count++
+	e.flushed = false
 }
 
 // flush explicitly flushes buffered encoder state before close().
 pub fn (mut e Encoder) flush(mut ctx bctx.Context) !int {
-	_ = e
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.Encoder.flush not implemented in phase 3 interface')
+	if !e.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized encoder')
+	}
+	if e.closed {
+		return errors.new_literal(err_closed, .closed, 'encoder is closed')
+	}
+	if e.in_flight {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reentrant encoder call')
+	}
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_canceled, .canceled, 'encoder flush canceled')
+	}
+	e.in_flight = true
+	defer {
+		e.in_flight = false
+	}
+	n := e.adapter.flush_fn(e.adapter.self, mut ctx)!
+	e.flushed = true
+	return n
 }
 
 // close terminates the encoder; fails with err_not_flushed if require_explicit_flush and unflushed.
 pub fn (mut e Encoder) close() ! {
-	_ = e
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.Encoder.close not implemented in phase 3 interface')
+	if !e.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized encoder')
+	}
+	if e.closed {
+		return errors.new_literal(err_closed, .closed, 'encoder is closed')
+	}
+	if e.in_flight {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reentrant encoder call')
+	}
+	if e.policy.require_explicit_flush && !e.flushed {
+		return errors.new_literal(err_not_flushed, .conflict, 'encoder must be explicitly flushed before close')
+	}
+	e.in_flight = true
+	defer {
+		e.in_flight = false
+	}
+	e.adapter.close_fn(e.adapter.self)!
+	e.closed = true
 }
 
 // destroy frees owned encoder state idempotently under -gc none.
@@ -663,24 +1176,121 @@ mut:
 	initialized bool
 }
 
+fn raw_codec_write(self voidptr, mut ctx bctx.Context, frame &Frame) ! {
+	_ = ctx
+	if self == unsafe { nil } {
+		return errors.new_literal(err_adapter_unavailable, .unavailable, 'raw codec adapter self is nil')
+	}
+	mut c := unsafe { &RawFrameCodec(self) }
+	if c == unsafe { nil } || !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized raw codec')
+	}
+	c.mtx.lock()
+	if !c.initialized {
+		c.mtx.unlock()
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized raw codec')
+	}
+	if c.count >= c.cap_frames {
+		c.mtx.unlock()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'raw codec buffer full')
+	}
+	cloned := frame.clone() or {
+		c.mtx.unlock()
+		return err
+	}
+	tail := (c.head + c.count) % c.cap_frames
+	c.buf[tail] = cloned
+	c.count++
+	c.mtx.unlock()
+}
+
+fn raw_codec_next(self voidptr, mut ctx bctx.Context, mut out_frame Frame) !bool {
+	_ = ctx
+	if self == unsafe { nil } {
+		return errors.new_literal(err_adapter_unavailable, .unavailable, 'raw codec adapter self is nil')
+	}
+	mut c := unsafe { &RawFrameCodec(self) }
+	if c == unsafe { nil } || !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized raw codec')
+	}
+	c.mtx.lock()
+	if !c.initialized {
+		c.mtx.unlock()
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized raw codec')
+	}
+	if c.count == 0 {
+		c.mtx.unlock()
+		return false
+	}
+	out_frame = c.buf[c.head]
+	c.buf[c.head] = Frame{}
+	c.head = (c.head + 1) % c.cap_frames
+	c.count--
+	c.mtx.unlock()
+	return true
+}
+
+fn raw_codec_flush(self voidptr, mut ctx bctx.Context) !int {
+	_ = ctx
+	if self == unsafe { nil } {
+		return errors.new_literal(err_adapter_unavailable, .unavailable, 'raw codec adapter self is nil')
+	}
+	c := unsafe { &RawFrameCodec(self) }
+	if c == unsafe { nil } || !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized raw codec')
+	}
+	return 0
+}
+
+fn raw_codec_close(self voidptr) ! {
+	if self == unsafe { nil } {
+		return errors.new_literal(err_adapter_unavailable, .unavailable, 'raw codec adapter self is nil')
+	}
+	c := unsafe { &RawFrameCodec(self) }
+	if c == unsafe { nil } || !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized raw codec')
+	}
+}
+
 // new_raw_codec constructs a bounded RawFrameCodec storing up to capacity frames.
 pub fn new_raw_codec(capacity int) !RawFrameCodec {
 	if capacity <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'raw codec capacity must be positive')
 	}
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.new_raw_codec not implemented in phase 3 interface')
+	mut mtx := sync.new_mutex()
+	mut buf := []Frame{len: capacity, cap: capacity}
+	return RawFrameCodec{
+		mtx:         mtx
+		buf:         buf
+		head:        0
+		count:       0
+		cap_frames:  capacity
+		initialized: true
+	}
 }
 
 // encoder_adapter returns a borrowed EncoderAdapterRef targeting c.
 pub fn (mut c RawFrameCodec) encoder_adapter() EncoderAdapterRef {
-	_ = c
-	return EncoderAdapterRef{}
+	return EncoderAdapterRef{
+		self:       voidptr(c)
+		codec_name: 'raw-frame'
+		license:    .permissive_royalty_free
+		write_fn:   raw_codec_write
+		flush_fn:   raw_codec_flush
+		close_fn:   raw_codec_close
+	}
 }
 
 // decoder_adapter returns a borrowed DecoderAdapterRef targeting c.
 pub fn (mut c RawFrameCodec) decoder_adapter() DecoderAdapterRef {
-	_ = c
-	return DecoderAdapterRef{}
+	return DecoderAdapterRef{
+		self:       voidptr(c)
+		codec_name: 'raw-frame'
+		license:    .permissive_royalty_free
+		next_fn:    raw_codec_next
+		flush_fn:   raw_codec_flush
+		close_fn:   raw_codec_close
+	}
 }
 
 // destroy frees all buffered Frames and mutex state idempotently under -gc none.
@@ -726,10 +1336,39 @@ mut:
 	initialized bool
 }
 
+fn map_flow_error(code int) IError {
+	return match code {
+		flow.err_canceled, flow.err_deadline_exceeded {
+			errors.new_literal(err_canceled, .canceled, 'frame pipe operation canceled')
+		}
+		flow.err_closed {
+			errors.new_literal(err_closed, .closed, 'frame pipe is closed')
+		}
+		flow.err_full, flow.err_limit_exceeded, flow.err_context_callbacks_full {
+			errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frame pipe is full')
+		}
+		else {
+			errors.new_literal(err_invalid_input, .invalid_input, 'frame pipe operation failed')
+		}
+	}
+}
+
 // new_frame_pipe creates a bounded FramePipe backed by flow.Channel[Frame].
 pub fn new_frame_pipe(cfg PipelineConfig) !FramePipe {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.new_frame_pipe not implemented in phase 3 interface')
+	ch := flow.new_channel[Frame](flow.ChannelConfig{
+		capacity:      cfg.capacity
+		backpressure:  cfg.backpressure
+		zero_on_clear: false
+	}) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return map_flow_error(code)
+	}
+	return FramePipe{
+		ch:          ch
+		initialized: true
+	}
 }
 
 // is_valid reports whether p is initialized.
@@ -749,17 +1388,55 @@ pub fn (p &FramePipe) len() int {
 // zeroing the caller's frame so an unconditional `defer { frame.destroy() }` is always safe.
 // On error (canceled, closed, fail_fast full), frame remains intact and caller-owned.
 pub fn (mut p FramePipe) send(mut ctx bctx.Context, mut frame Frame) !flow.SendStatus {
-	_ = p
-	_ = ctx
-	_ = frame
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.FramePipe.send not implemented in phase 3 interface')
+	if !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frame pipe')
+	}
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized context')
+	}
+	if !frame.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frame')
+	}
+	res := p.ch.send(mut ctx, frame) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return map_flow_error(code)
+	}
+	match res.status {
+		.dropped_newest {
+			frame.destroy()
+		}
+		.dropped_oldest {
+			if res.has_evicted {
+				mut ev := res.evicted
+				ev.destroy()
+			}
+			frame = Frame{}
+		}
+		.accepted {
+			frame = Frame{}
+		}
+		.unset {
+			return errors.new_literal(err_uninitialized, .internal, 'unexpected unset send status')
+		}
+	}
+	return res.status
 }
 
 // recv receives the next owned Frame or returns (Frame{}, false) when closed and drained.
 pub fn (mut p FramePipe) recv(mut ctx bctx.Context) !(Frame, bool) {
-	_ = p
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unavailable, 'media.FramePipe.recv not implemented in phase 3 interface')
+	if !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized frame pipe')
+	}
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized context')
+	}
+	frame, ok := p.ch.recv(mut ctx) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return map_flow_error(code)
+	}
+	return frame, ok
 }
 
 // close closes the FramePipe so no further frames are accepted while buffered frames remain readable.

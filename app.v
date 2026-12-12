@@ -210,18 +210,30 @@ mut:
 // Mutex-synchronized while alive; single owner calls destroy() idempotently under -gc none.
 pub struct App {
 mut:
-	mtx         &sync.Mutex = unsafe { nil }
-	cfg         AppConfig
-	services    []ServiceEntry
-	cur_state   LifecycleState
-	last_report RunReport
-	initialized bool
+	mtx           &sync.Mutex = unsafe { nil }
+	cfg           AppConfig
+	services      []ServiceEntry
+	cur_state     LifecycleState
+	starting      bool
+	active_probes int
+	last_report   RunReport
+	initialized   bool
 }
 
 // new_app constructs a validated App in LifecycleState.created.
 pub fn new_app(cfg AppConfig) !App {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'app.new_app not implemented in phase 3 interface')
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	mut services := []ServiceEntry{cap: cfg.max_services}
+	unsafe { services.flags.set(.noslices) }
+	return App{
+		mtx:         mtx
+		cfg:         cfg
+		services:    services
+		cur_state:   .created
+		initialized: true
+	}
 }
 
 // is_valid reports whether a is initialized.
@@ -272,46 +284,515 @@ pub fn (a &App) last_run_report() RunReport {
 	return rep
 }
 
+fn check_app_ctx(ctx &bctx.Context) ! {
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_timeout, .timeout, 'context deadline exceeded')
+		}
+		return errors.new_literal(err_canceled, .canceled, 'context canceled')
+	}
+}
+
+fn clamped_shutdown_deadline(now_ns u64, timeout_ms u64, parent_dl ?u64) u64 {
+	timeout_ns := if timeout_ms > max_u64 / u64(1_000_000) {
+		max_u64
+	} else {
+		timeout_ms * u64(1_000_000)
+	}
+	mut target := if max_u64 - now_ns < timeout_ns {
+		max_u64
+	} else {
+		now_ns + timeout_ns
+	}
+	if pd := parent_dl {
+		if pd < target {
+			target = pd
+		}
+	}
+	return target
+}
+
+fn (mut a App) rollback_services(svcs []ServiceRef, count int) int {
+	if count <= 0 {
+		return 0
+	}
+	mut base_ctx := &bctx.Context{}
+	unsafe {
+		*base_ctx = bctx.background_with_clock(a.cfg.clock.mono_source()) or {
+			errors.destroy_error(err)
+			bctx.background()
+		}
+	}
+	defer {
+		base_ctx.destroy()
+		unsafe { free(base_ctx) }
+	}
+	now_ns := base_ctx.clock_source().now_ns()
+	dl := clamped_shutdown_deadline(now_ns, a.cfg.shutdown_timeout_ms, none)
+	rb_c, mut rb_cancel := bctx.with_deadline_bounded(mut *base_ctx, dl, 4, 4) or {
+		errors.destroy_error(err)
+		for i := count - 1; i >= 0; i-- {
+			svcs[i].stop_fn(svcs[i].self, mut *base_ctx) or { errors.destroy_error(err) }
+		}
+		return count
+	}
+	mut rb_ctx := &bctx.Context{}
+	unsafe {
+		*rb_ctx = rb_c
+	}
+	defer {
+		rb_cancel.close()
+		rb_ctx.destroy()
+		unsafe { free(rb_ctx) }
+	}
+	for i := count - 1; i >= 0; i-- {
+		svcs[i].stop_fn(svcs[i].self, mut *rb_ctx) or { errors.destroy_error(err) }
+	}
+	return count
+}
+
 // register adds a validated ServiceRef in registration order (allowed only in .created state).
 // Error-atomic: rejected registrations leave registered services unchanged.
 pub fn (mut a App) register(svc ServiceRef) ! {
-	_ = a
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized app')
+	}
 	svc.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'app.register not implemented in phase 3 interface')
+	mut m := a.mtx
+	m.lock()
+	defer {
+		m.unlock()
+	}
+	if a.cur_state != .created || a.starting {
+		return errors.new_literal(err_invalid_state, .conflict, 'cannot register service outside created state')
+	}
+	if a.services.len >= a.cfg.max_services {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'service limit exceeded')
+	}
+	for e in a.services {
+		if e.name == svc.name {
+			return errors.new_literal(err_duplicate_service, .conflict, 'duplicate service name')
+		}
+	}
+	owned_name := svc.name.clone()
+	a.services << ServiceEntry{
+		svc:   ServiceRef{
+			...svc
+			name: owned_name
+		}
+		name:  owned_name
+		phase: .registered
+	}
 }
 
 // start initializes all registered services (0..N-1) then starts them (0..N-1) in forward registration order.
 // If any init_fn or start_fn fails, every service whose init_fn or start_fn succeeded (including services
 // initialized prior to a start failure) receives stop_fn in exact reverse order so zero resources leak.
 pub fn (mut a App) start(mut ctx bctx.Context) ! {
-	_ = a
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unavailable, 'app.start not implemented in phase 3 interface')
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized app')
+	}
+	check_app_ctx(&ctx)!
+	mut m := a.mtx
+	m.lock()
+	if a.cur_state != .created || a.starting {
+		m.unlock()
+		return errors.new_literal(err_invalid_state, .conflict, 'app can only start from created state')
+	}
+	a.starting = true
+	n := a.services.len
+	mut svcs := []ServiceRef{cap: n}
+	unsafe { svcs.flags.set(.noslices) }
+	for i := 0; i < n; i++ {
+		svcs << a.services[i].svc
+	}
+	m.unlock()
+	defer {
+		unsafe { svcs.free() }
+	}
+
+	// Phase 1: forward init (0..N-1).
+	for i := 0; i < n; i++ {
+		check_app_ctx(&ctx) or {
+			rb := a.rollback_services(svcs, i)
+			m.lock()
+			for j := i - 1; j >= 0; j-- {
+				a.services[j].phase = .stopped
+			}
+			a.cur_state = .failed
+			a.starting = false
+			a.last_report = RunReport{
+				rolled_back_count: rb
+				final_state:       .failed
+			}
+			m.unlock()
+			return err
+		}
+		if svcs[i].init_fn != unsafe { nil } {
+			svcs[i].init_fn(svcs[i].self, mut ctx) or {
+				errors.destroy_error(err)
+				rb := a.rollback_services(svcs, i)
+				m.lock()
+				for j := i - 1; j >= 0; j-- {
+					a.services[j].phase = .stopped
+				}
+				a.cur_state = .failed
+				a.starting = false
+				a.last_report = RunReport{
+					rolled_back_count: rb
+					final_state:       .failed
+				}
+				m.unlock()
+				return errors.new_literal(err_start_failed, .unavailable, 'service init failed')
+			}
+		}
+		m.lock()
+		a.services[i].phase = .initialized
+		m.unlock()
+	}
+
+	m.lock()
+	a.cur_state = .initialized
+	m.unlock()
+
+	// Phase 2: forward start (0..N-1). On failure, roll back ALL N initialized services in reverse.
+	for i := 0; i < n; i++ {
+		check_app_ctx(&ctx) or {
+			rb := a.rollback_services(svcs, n)
+			m.lock()
+			for j := n - 1; j >= 0; j-- {
+				a.services[j].phase = .stopped
+			}
+			a.cur_state = .failed
+			a.starting = false
+			a.last_report = RunReport{
+				started_count:     i
+				rolled_back_count: rb
+				final_state:       .failed
+			}
+			m.unlock()
+			return err
+		}
+		svcs[i].start_fn(svcs[i].self, mut ctx) or {
+			errors.destroy_error(err)
+			rb := a.rollback_services(svcs, n)
+			m.lock()
+			for j := n - 1; j >= 0; j-- {
+				a.services[j].phase = .stopped
+			}
+			a.cur_state = .failed
+			a.starting = false
+			a.last_report = RunReport{
+				started_count:     i
+				rolled_back_count: rb
+				final_state:       .failed
+			}
+			m.unlock()
+			return errors.new_literal(err_start_failed, .unavailable, 'service start failed')
+		}
+		m.lock()
+		a.services[i].phase = .started
+		m.unlock()
+	}
+
+	m.lock()
+	a.cur_state = .running
+	a.starting = false
+	m.unlock()
 }
 
 // stop shuts down all started services in exact reverse registration order under shutdown_timeout_ms clamped to ctx.
 pub fn (mut a App) stop(mut ctx bctx.Context) !RunReport {
-	_ = a
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unavailable, 'app.stop not implemented in phase 3 interface')
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized app')
+	}
+	check_app_ctx(&ctx)!
+	mut m := a.mtx
+	m.lock()
+	if a.cur_state != .running {
+		m.unlock()
+		return errors.new_literal(err_invalid_state, .conflict, 'app can only stop from running state')
+	}
+	a.cur_state = .stopping
+	for a.active_probes > 0 {
+		m.unlock()
+		m.lock()
+	}
+	n := a.services.len
+	mut svcs := []ServiceRef{cap: n}
+	unsafe { svcs.flags.set(.noslices) }
+	mut started := []bool{cap: n}
+	unsafe { started.flags.set(.noslices) }
+	mut started_cnt := 0
+	for i := 0; i < n; i++ {
+		svcs << a.services[i].svc
+		is_started := a.services[i].phase == .started
+		started << is_started
+		if is_started {
+			started_cnt++
+		}
+	}
+	m.unlock()
+	defer {
+		unsafe {
+			svcs.free()
+			started.free()
+		}
+	}
+
+	now_ns := ctx.clock_source().now_ns()
+	dl := clamped_shutdown_deadline(now_ns, a.cfg.shutdown_timeout_ms, ctx.deadline_ns())
+	mut fallback_base := &bctx.Context{}
+	mut has_fallback_base := false
+	mut stop_ctx := &bctx.Context{}
+	mut stop_cancel := bctx.Cancel{}
+	mut has_stop_ctx := false
+	defer {
+		if has_stop_ctx {
+			stop_cancel.close()
+			stop_ctx.destroy()
+		}
+		unsafe { free(stop_ctx) }
+		if has_fallback_base {
+			fallback_base.destroy()
+		}
+		unsafe { free(fallback_base) }
+	}
+	if sc, s_cancel := bctx.with_deadline_bounded(mut ctx, dl, 4, 4) {
+		unsafe {
+			*stop_ctx = sc
+		}
+		stop_cancel = s_cancel
+		has_stop_ctx = true
+	} else {
+		errors.destroy_error(err)
+		unsafe {
+			*fallback_base = bctx.background_with_clock(a.cfg.clock.mono_source()) or {
+				errors.destroy_error(err)
+				bctx.background()
+			}
+		}
+		has_fallback_base = true
+		fb_now := fallback_base.clock_source().now_ns()
+		fb_dl := clamped_shutdown_deadline(fb_now, a.cfg.shutdown_timeout_ms, none)
+		if sc2, s_cancel2 := bctx.with_deadline_bounded(mut *fallback_base, fb_dl, 4, 4) {
+			unsafe {
+				*stop_ctx = sc2
+			}
+			stop_cancel = s_cancel2
+			has_stop_ctx = true
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+	mut active_stop_ctx := if has_stop_ctx { stop_ctx } else { fallback_base }
+
+	mut stopped_cnt := 0
+	mut stop_err_cnt := 0
+	for i := n - 1; i >= 0; i-- {
+		if !started[i] {
+			continue
+		}
+		svcs[i].stop_fn(svcs[i].self, mut *active_stop_ctx) or {
+			errors.destroy_error(err)
+			stop_err_cnt++
+			if a.cfg.shutdown_policy == .stop_on_first_error {
+				break
+			}
+			continue
+		}
+		stopped_cnt++
+		m.lock()
+		a.services[i].phase = .stopped
+		m.unlock()
+	}
+
+	rep := RunReport{
+		started_count:    started_cnt
+		stopped_count:    stopped_cnt
+		stop_error_count: stop_err_cnt
+		final_state:      .stopped
+	}
+	m.lock()
+	a.last_report = rep
+	a.cur_state = .stopped
+	m.unlock()
+
+	if stop_err_cnt > 0 {
+		return errors.new_literal(err_stop_failed, .unavailable, 'one or more services failed to stop')
+	}
+	return rep
 }
 
 // run starts all services, executes work_fn(mut ctx, user_data), and unconditionally performs reverse stop before returning.
 pub fn (mut a App) run(mut ctx bctx.Context, work_fn AppWorkFn, user_data voidptr) !RunReport {
-	_ = a
-	_ = ctx
-	_ = work_fn
-	_ = user_data
-	return errors.new_literal(err_uninitialized, .unavailable, 'app.run not implemented in phase 3 interface')
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized app')
+	}
+	if work_fn == unsafe { nil } {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'nil work_fn')
+	}
+	a.start(mut ctx)!
+	work_fn(mut ctx, user_data) or {
+		if ctx.is_done() {
+			mut fallback_ctx := bctx.background_with_clock(a.cfg.clock.mono_source()) or {
+				errors.destroy_error(err)
+				bctx.background()
+			}
+			_ = a.stop(mut fallback_ctx) or {
+				errors.destroy_error(err)
+				RunReport{}
+			}
+			fallback_ctx.destroy()
+		} else {
+			_ = a.stop(mut ctx) or {
+				errors.destroy_error(err)
+				RunReport{}
+			}
+		}
+		return err
+	}
+	if ctx.is_done() {
+		mut fallback_ctx := bctx.background_with_clock(a.cfg.clock.mono_source()) or {
+			errors.destroy_error(err)
+			bctx.background()
+		}
+		defer {
+			fallback_ctx.destroy()
+		}
+		return a.stop(mut fallback_ctx)
+	}
+	return a.stop(mut ctx)
 }
 
 // check_health evaluates liveness or readiness with distinct lifecycle semantics.
 // Readiness always reports .unhealthy outside .running; liveness distinguishes active phases from .stopped/.failed.
 pub fn (mut a App) check_health(mut ctx bctx.Context, kind ProbeKind) !HealthReport {
-	_ = a
-	_ = ctx
-	_ = kind
-	return errors.new_literal(err_uninitialized, .unavailable, 'app.check_health not implemented in phase 3 interface')
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized app')
+	}
+	if kind == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'unset probe kind')
+	}
+	check_app_ctx(&ctx)!
+
+	mut m := a.mtx
+	m.lock()
+	st := a.cur_state
+	n := a.services.len
+	if st != .running {
+		m.unlock()
+		overall := if kind == .readiness {
+			HealthStatus.unhealthy
+		} else {
+			match st {
+				.created, .initialized, .stopping { HealthStatus.healthy }
+				else { HealthStatus.unhealthy }
+			}
+		}
+		checked_ns := a.cfg.clock.now_mono_ns() or {
+			errors.destroy_error(err)
+			u64(0)
+		}
+		return HealthReport{
+			kind:               kind
+			overall:            overall
+			checked_at_mono_ns: checked_ns
+			services:           []ServiceHealth{}
+			initialized:        true
+		}
+	}
+	a.active_probes++
+	mut svcs := []ServiceRef{cap: n}
+	unsafe { svcs.flags.set(.noslices) }
+	for i := 0; i < n; i++ {
+		svcs << a.services[i].svc
+	}
+	m.unlock()
+	defer {
+		m.lock()
+		a.active_probes--
+		m.unlock()
+		unsafe { svcs.free() }
+	}
+
+	mut results := []ServiceHealth{cap: n}
+	unsafe { results.flags.set(.noslices) }
+	mut ok_flag := false
+	defer {
+		if !ok_flag {
+			for i := 0; i < results.len; i++ {
+				results[i].destroy()
+			}
+			if results.cap > 0 {
+				unsafe { results.free() }
+			}
+		}
+	}
+
+	mut healthy_cnt := 0
+	mut degraded_cnt := 0
+	mut unhealthy_cnt := 0
+	for i := 0; i < n; i++ {
+		mut status := HealthStatus.healthy
+		mut err_code := 0
+		if svcs[i].health_fn != unsafe { nil } {
+			probe_res := svcs[i].health_fn(svcs[i].self, mut ctx, kind) or {
+				err_code = errors.code_of(err)
+				errors.destroy_error(err)
+				HealthStatus.unhealthy
+			}
+			if probe_res == .unset {
+				status = .unhealthy
+				if err_code == 0 {
+					err_code = err_invalid_input
+				}
+			} else {
+				status = probe_res
+			}
+		}
+		match status {
+			.healthy { healthy_cnt++ }
+			.degraded { degraded_cnt++ }
+			else { unhealthy_cnt++ }
+		}
+		svc_name := if svcs[i].name == '' { '' } else { svcs[i].name.clone() }
+		results << ServiceHealth{
+			name:       svc_name
+			kind:       kind
+			status:     status
+			error_code: err_code
+			owned:      true
+		}
+	}
+
+	overall := if unhealthy_cnt > 0 {
+		HealthStatus.unhealthy
+	} else if degraded_cnt > 0 {
+		HealthStatus.degraded
+	} else {
+		HealthStatus.healthy
+	}
+	checked_ns := a.cfg.clock.now_mono_ns() or {
+		errors.destroy_error(err)
+		u64(0)
+	}
+	ok_flag = true
+	return HealthReport{
+		kind:               kind
+		overall:            overall
+		checked_at_mono_ns: checked_ns
+		healthy_count:      healthy_cnt
+		degraded_count:     degraded_cnt
+		unhealthy_count:    unhealthy_cnt
+		services:           results
+		initialized:        true
+	}
 }
 
 // destroy releases all owned names, buffers, and mutex state idempotently under -gc none.

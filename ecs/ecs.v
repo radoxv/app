@@ -116,8 +116,8 @@ pub fn (d ComponentDesc) validate() ! {
 	}
 	stride := lay.stride_bytes()
 	lay.destroy()
-	if stride > u64(max_u32) {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'component padded stride exceeds u32')
+	if stride > u64(max_i32) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'component padded stride exceeds i32')
 	}
 }
 
@@ -181,8 +181,50 @@ mut:
 // new_world creates an initialized ECS World with bounded SlotMap and archetype capacity.
 pub fn new_world(cfg WorldConfig) !World {
 	cfg.validate()!
-	_ = memory.err_overflow
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.new_world not implemented in phase 3 interface')
+	mut records := slots.new_slot_map[EntityLoc](slots.SlotMapConfig{
+		capacity:       cfg.max_entities
+		max_generation: max_u32
+		wrap_policy:    cfg.wrap_policy
+		zero_on_remove: false
+	}) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == slots.err_overflow {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'world entity capacity overflow')
+		}
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid world slot map config')
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			records.destroy()
+		}
+	}
+	mut mask0 := bitset.new_bit_set(cfg.max_components) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to allocate archetype bitset')
+	}
+	defer {
+		if !ok {
+			mask0.destroy()
+		}
+	}
+	mut components := []RegisteredComp{cap: cfg.max_components}
+	mut archetypes := []Archetype{cap: cfg.max_archetypes}
+	archetypes << Archetype{
+		mask:     mask0
+		entities: []Entity{}
+		columns:  []SoaColumn{}
+	}
+	ok = true
+	return World{
+		cfg:         cfg
+		records:     records
+		components:  components
+		archetypes:  archetypes
+		epoch:       0
+		initialized: true
+	}
 }
 
 // is_valid reports whether w is initialized.
@@ -213,24 +255,263 @@ pub fn (w &World) structural_epoch() u64 {
 	return w.epoch
 }
 
+fn (w &World) validate_entity(e Entity) !EntityLoc {
+	if !w.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized world')
+	}
+	if !e.is_valid() {
+		return errors.new_literal(err_stale_entity, .conflict, 'invalid entity handle')
+	}
+	loc := w.records.get_checked(e.handle) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == slots.err_store_mismatch {
+			return errors.new_literal(err_store_mismatch, .conflict, 'entity belongs to a different world')
+		}
+		return errors.new_literal(err_stale_entity, .conflict, 'stale or despawned entity')
+	}
+	return loc
+}
+
+fn (w &World) validate_component(comp ComponentId) !RegisteredComp {
+	if !w.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized world')
+	}
+	if !comp.is_valid() {
+		return errors.new_literal(err_unknown_component, .invalid_input, 'invalid component id')
+	}
+	if comp.wid != w.records.store_id() {
+		return errors.new_literal(err_store_mismatch, .conflict, 'component id belongs to a different world')
+	}
+	if int(comp.id) >= w.components.len {
+		return errors.new_literal(err_unknown_component, .invalid_input, 'unknown component id')
+	}
+	return w.components[int(comp.id)]
+}
+
+fn (mut w World) swap_remove_from_archetype(arch_idx int, row_idx int) ! {
+	mut arch := &w.archetypes[arch_idx]
+	last := arch.entities.len - 1
+	if row_idx != last {
+		moved_ent := arch.entities[last]
+		arch.entities[row_idx] = moved_ent
+		w.records.replace(moved_ent.handle, EntityLoc{
+			archetype_idx: arch_idx
+			row_idx:       row_idx
+		})!
+		for c := 0; c < arch.columns.len; c++ {
+			stride := int(arch.columns[c].stride)
+			dst_off := row_idx * stride
+			src_off := last * stride
+			unsafe { vmemcpy(&arch.columns[c].data[dst_off], &arch.columns[c].data[src_off], stride) }
+		}
+	}
+	arch.entities.delete_last()
+	for c := 0; c < arch.columns.len; c++ {
+		stride := int(arch.columns[c].stride)
+		new_len := arch.entities.len * stride
+		arch.columns[c].data.trim(new_len)
+	}
+}
+
+fn (w &World) arch_matches_delta(cand_idx int, src_idx int, toggle_comp int, add bool) !bool {
+	for b := 0; b < w.components.len; b++ {
+		want := if b == toggle_comp {
+			add
+		} else {
+			w.archetypes[src_idx].mask.test(b)!
+		}
+		if w.archetypes[cand_idx].mask.test(b)! != want {
+			return false
+		}
+	}
+	return true
+}
+
+fn (w &World) find_archetype_delta(src_idx int, toggle_comp int, add bool) !int {
+	for i := 0; i < w.archetypes.len; i++ {
+		if w.arch_matches_delta(i, src_idx, toggle_comp, add)! {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (w &World) preflight_archetype_delta(src_idx int, toggle_comp int, add bool) ! {
+	existing_idx := w.find_archetype_delta(src_idx, toggle_comp, add)!
+	if existing_idx < 0 {
+		if w.archetypes.len >= w.cfg.max_archetypes {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'archetype capacity exceeded')
+		}
+		return
+	}
+	target_rows := u64(w.archetypes[existing_idx].entities.len) + 1
+	for col in w.archetypes[existing_idx].columns {
+		needed := memory.checked_mul_u64(target_rows, u64(col.stride)) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'component column byte size overflow')
+		}
+		if needed > u64(max_i32) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'component column byte size exceeds i32')
+		}
+	}
+}
+
+fn (mut w World) find_or_create_archetype_delta(src_idx int, toggle_comp int, add bool) !int {
+	existing_idx := w.find_archetype_delta(src_idx, toggle_comp, add)!
+	if existing_idx >= 0 {
+		return existing_idx
+	}
+	if w.archetypes.len >= w.cfg.max_archetypes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'archetype capacity exceeded')
+	}
+	mut want_bits := [256]bool{}
+	mut col_count := 0
+	for b := 0; b < w.components.len; b++ {
+		want := if b == toggle_comp {
+			add
+		} else {
+			w.archetypes[src_idx].mask.test(b)!
+		}
+		want_bits[b] = want
+		if want {
+			col_count++
+		}
+	}
+	w.archetypes << Archetype{
+		mask:     bitset.new_bit_set(w.cfg.max_components) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_config, .invalid_input, 'failed to allocate archetype mask')
+		}
+		entities: []Entity{}
+		columns:  []SoaColumn{cap: col_count}
+	}
+	arch_idx := w.archetypes.len - 1
+	for bit_idx := 0; bit_idx < w.components.len; bit_idx++ {
+		if want_bits[bit_idx] {
+			w.archetypes[arch_idx].mask.set(bit_idx)!
+			w.archetypes[arch_idx].columns << SoaColumn{
+				comp_id: u16(bit_idx)
+				stride:  w.components[bit_idx].stride
+				data:    []u8{}
+			}
+		}
+	}
+	return arch_idx
+}
+
+fn (mut w World) append_entity(arch_idx int, ent Entity) {
+	mut arch := &w.archetypes[arch_idx]
+	if arch.entities.len >= arch.entities.cap {
+		next_cap := if arch.entities.cap == 0 { 4 } else { arch.entities.cap * 2 }
+		mut next_arr := []Entity{len: arch.entities.len, cap: next_cap}
+		if arch.entities.len > 0 {
+			unsafe { vmemcpy(next_arr.data, arch.entities.data, arch.entities.len * int(sizeof(Entity))) }
+		}
+		if arch.entities.cap > 0 {
+			unsafe { arch.entities.free() }
+		}
+		arch.entities = next_arr
+	}
+	arch.entities << ent
+}
+
+fn (mut w World) append_zeroed_slot(arch_idx int, col_idx int, stride int) !int {
+	old_len := w.archetypes[arch_idx].columns[col_idx].data.len
+	new_len_u64 := memory.checked_add_u64(u64(old_len), u64(stride)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'component column byte size overflow')
+	}
+	if new_len_u64 > u64(max_i32) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'component column byte size exceeds i32')
+	}
+	if w.archetypes[arch_idx].columns[col_idx].data.cap < int(new_len_u64) {
+		cur_cap := w.archetypes[arch_idx].columns[col_idx].data.cap
+		mut next_cap := if cur_cap == 0 { stride * 4 } else { cur_cap * 2 }
+		if next_cap < int(new_len_u64) {
+			next_cap = int(new_len_u64)
+		}
+		mut next_buf := []u8{len: old_len, cap: next_cap}
+		if old_len > 0 {
+			unsafe { vmemcpy(next_buf.data, w.archetypes[arch_idx].columns[col_idx].data.data, old_len) }
+		}
+		if cur_cap > 0 {
+			unsafe { w.archetypes[arch_idx].columns[col_idx].data.free() }
+		}
+		w.archetypes[arch_idx].columns[col_idx].data = next_buf
+	}
+	unsafe { w.archetypes[arch_idx].columns[col_idx].data.grow_len(stride) }
+	unsafe { vmemset(&w.archetypes[arch_idx].columns[col_idx].data[old_len], 0, stride) }
+	return old_len
+}
+
 // register_component validates and registers a new component column descriptor (error-atomic).
 pub fn (mut w World) register_component(desc ComponentDesc) !ComponentId {
-	_ = w
+	if !w.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized world')
+	}
 	desc.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.register_component not implemented in phase 3 interface')
+	if w.components.len >= w.cfg.max_components {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'component capacity exceeded')
+	}
+	for c in w.components {
+		if c.name == desc.name {
+			return errors.new_literal(err_duplicate_component, .conflict, 'duplicate component name')
+		}
+	}
+	mut lay := layout.from_size_align(u64(desc.size_bytes), u64(desc.align_bytes))!
+	stride := u32(lay.stride_bytes())
+	lay.destroy()
+	idx := w.components.len
+	cid := ComponentId{
+		wid:   w.records.store_id()
+		id:    u16(idx)
+		valid: true
+	}
+	w.components << RegisteredComp{
+		id:     cid
+		name:   desc.name.clone()
+		size:   desc.size_bytes
+		align:  desc.align_bytes
+		stride: stride
+	}
+	return cid
 }
 
 // spawn allocates a new generational Entity in the empty archetype and increments structural_epoch.
 pub fn (mut w World) spawn() !Entity {
-	_ = w
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.spawn not implemented in phase 3 interface')
+	if !w.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized world')
+	}
+	if w.records.len() >= w.cfg.max_entities {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'entity capacity exceeded')
+	}
+	row_idx := w.archetypes[0].entities.len
+	h := w.records.insert(EntityLoc{
+		archetype_idx: 0
+		row_idx:       row_idx
+	}) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == slots.err_exhausted {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'entity capacity exceeded')
+		}
+		return errors.new_literal(err_invalid_input, .invalid_input, 'entity insert failed')
+	}
+	ent := Entity{
+		handle: h
+	}
+	w.append_entity(0, ent)
+	w.epoch++
+	return ent
 }
 
 // despawn removes e from its archetype using O(1) swap-remove, retires its handle, and increments structural_epoch.
 pub fn (mut w World) despawn(e Entity) ! {
-	_ = w
-	_ = e
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.despawn not implemented in phase 3 interface')
+	loc := w.validate_entity(e)!
+	w.swap_remove_from_archetype(loc.archetype_idx, loc.row_idx)!
+	_ := w.records.remove(e.handle)!
+	w.epoch++
 }
 
 // is_alive reports whether e is a live entity belonging to w.
@@ -243,44 +524,157 @@ pub fn (w &World) is_alive(e Entity) bool {
 
 // set_component writes exact-size component bytes for e, migrating e to the target SoA archetype if newly added.
 pub fn (mut w World) set_component(e Entity, comp ComponentId, data []u8) ! {
-	_ = w
-	_ = e
-	_ = comp
-	_ = data
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.set_component not implemented in phase 3 interface')
+	loc := w.validate_entity(e)!
+	rc := w.validate_component(comp)!
+	if data.len != int(rc.size) {
+		return errors.new_literal(err_size_mismatch, .invalid_input, 'component payload size mismatch')
+	}
+	mut staged := []u8{len: data.len, cap: data.len}
+	unsafe { staged.flags.set(.noslices) }
+	defer {
+		unsafe { staged.free() }
+	}
+	if data.len > 0 {
+		unsafe { vmemcpy(staged.data, data.data, data.len) }
+	}
+	has := w.archetypes[loc.archetype_idx].mask.test(int(comp.id))!
+	if has {
+		mut arch := &w.archetypes[loc.archetype_idx]
+		for c := 0; c < arch.columns.len; c++ {
+			if arch.columns[c].comp_id == comp.id {
+				off := loc.row_idx * int(arch.columns[c].stride)
+				unsafe { vmemcpy(&arch.columns[c].data[off], staged.data, staged.len) }
+				return
+			}
+		}
+		return errors.new_literal(err_unknown_component, .internal, 'missing column in archetype')
+	}
+	w.preflight_archetype_delta(loc.archetype_idx, int(comp.id), true)!
+	target_idx := w.find_or_create_archetype_delta(loc.archetype_idx, int(comp.id), true)!
+	new_row := w.archetypes[target_idx].entities.len
+	w.append_entity(target_idx, e)
+	for c := 0; c < w.archetypes[target_idx].columns.len; c++ {
+		stride := int(w.archetypes[target_idx].columns[c].stride)
+		cid := w.archetypes[target_idx].columns[c].comp_id
+		dst_off := w.append_zeroed_slot(target_idx, c, stride)!
+		if cid == comp.id {
+			unsafe { vmemcpy(&w.archetypes[target_idx].columns[c].data[dst_off], staged.data, staged.len) }
+		} else {
+			for sc in w.archetypes[loc.archetype_idx].columns {
+				if sc.comp_id == cid {
+					src_off := loc.row_idx * stride
+					unsafe {
+						vmemcpy(&w.archetypes[target_idx].columns[c].data[dst_off], &sc.data[src_off],
+							stride)
+					}
+					break
+				}
+			}
+		}
+	}
+	w.records.replace(e.handle, EntityLoc{
+		archetype_idx: target_idx
+		row_idx:       new_row
+	})!
+	w.swap_remove_from_archetype(loc.archetype_idx, loc.row_idx)!
+	w.epoch++
 }
 
 // has_component reports whether live entity e currently holds component comp.
 pub fn (w &World) has_component(e Entity, comp ComponentId) bool {
-	_ = w
-	_ = e
-	_ = comp
-	return false
+	if !w.initialized || !e.is_valid() || !comp.is_valid()
+		|| comp.wid != w.records.store_id() || int(comp.id) >= w.components.len {
+		return false
+	}
+	loc := w.records.get(e.handle) or { return false }
+	has := w.archetypes[loc.archetype_idx].mask.test(int(comp.id)) or {
+		errors.destroy_error(err)
+		return false
+	}
+	return has
 }
 
 // get_component_bytes returns a borrowed read-only byte slice of comp on e, or none if e is stale or lacks comp.
 pub fn (w &World) get_component_bytes(e Entity, comp ComponentId) ?[]u8 {
-	_ = w
-	_ = e
-	_ = comp
+	if !w.initialized || !e.is_valid() || !comp.is_valid()
+		|| comp.wid != w.records.store_id() || int(comp.id) >= w.components.len {
+		return none
+	}
+	loc := w.records.get(e.handle) or { return none }
+	arch := &w.archetypes[loc.archetype_idx]
+	has := arch.mask.test(int(comp.id)) or {
+		errors.destroy_error(err)
+		return none
+	}
+	if !has {
+		return none
+	}
+	rc := w.components[int(comp.id)]
+	for c := 0; c < arch.columns.len; c++ {
+		if arch.columns[c].comp_id == comp.id {
+			off := loc.row_idx * int(arch.columns[c].stride)
+			return arch.columns[c].data[off..off + int(rc.size)]
+		}
+	}
 	return none
 }
 
 // get_component_into copies comp bytes for live entity e into dst (returns false if entity lacks comp; fails on stale/cross-world/small dst).
 pub fn (w &World) get_component_into(e Entity, comp ComponentId, mut dst []u8) !bool {
-	_ = w
-	_ = e
-	_ = comp
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.get_component_into not implemented in phase 3 interface')
+	loc := w.validate_entity(e)!
+	rc := w.validate_component(comp)!
+	arch := &w.archetypes[loc.archetype_idx]
+	has := arch.mask.test(int(comp.id))!
+	if !has {
+		return false
+	}
+	if dst.len < int(rc.size) {
+		return errors.new_literal(err_size_mismatch, .limit_exceeded, 'destination buffer smaller than component size')
+	}
+	for c := 0; c < arch.columns.len; c++ {
+		if arch.columns[c].comp_id == comp.id {
+			off := loc.row_idx * int(arch.columns[c].stride)
+			unsafe { vmemcpy(dst.data, &arch.columns[c].data[off], int(rc.size)) }
+			return true
+		}
+	}
+	return false
 }
 
 // remove_component removes comp from e (migrating archetypes and incrementing structural_epoch), returning false if absent.
 pub fn (mut w World) remove_component(e Entity, comp ComponentId) !bool {
-	_ = w
-	_ = e
-	_ = comp
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.remove_component not implemented in phase 3 interface')
+	loc := w.validate_entity(e)!
+	_ = w.validate_component(comp)!
+	has := w.archetypes[loc.archetype_idx].mask.test(int(comp.id))!
+	if !has {
+		return false
+	}
+	w.preflight_archetype_delta(loc.archetype_idx, int(comp.id), false)!
+	target_idx := w.find_or_create_archetype_delta(loc.archetype_idx, int(comp.id), false)!
+	new_row := w.archetypes[target_idx].entities.len
+	w.append_entity(target_idx, e)
+	for c := 0; c < w.archetypes[target_idx].columns.len; c++ {
+		stride := int(w.archetypes[target_idx].columns[c].stride)
+		cid := w.archetypes[target_idx].columns[c].comp_id
+		dst_off := w.append_zeroed_slot(target_idx, c, stride)!
+		for sc in w.archetypes[loc.archetype_idx].columns {
+			if sc.comp_id == cid {
+				src_off := loc.row_idx * stride
+				unsafe {
+					vmemcpy(&w.archetypes[target_idx].columns[c].data[dst_off], &sc.data[src_off],
+						stride)
+				}
+				break
+			}
+		}
+	}
+	w.records.replace(e.handle, EntityLoc{
+		archetype_idx: target_idx
+		row_idx:       new_row
+	})!
+	w.swap_remove_from_archetype(loc.archetype_idx, loc.row_idx)!
+	w.epoch++
+	return true
 }
 
 // QuerySpec declares required (with_components) and excluded (without_components) component filters.
@@ -332,9 +726,58 @@ mut:
 
 // query opens a QueryCursor matching spec at w's current structural_epoch.
 pub fn (w &World) query(spec QuerySpec) !QueryCursor {
-	_ = w
+	if !w.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized world')
+	}
 	spec.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.World.query not implemented in phase 3 interface')
+	for c in spec.with_components {
+		_ = w.validate_component(c)!
+	}
+	for c in spec.without_components {
+		_ = w.validate_component(c)!
+	}
+	mut arch_indices := []int{cap: w.archetypes.len}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { arch_indices.free() }
+		}
+	}
+	for i := 0; i < w.archetypes.len; i++ {
+		if w.archetypes[i].entities.len == 0 {
+			continue
+		}
+		mut matches := true
+		for wc in spec.with_components {
+			has := w.archetypes[i].mask.test(int(wc.id))!
+			if !has {
+				matches = false
+				break
+			}
+		}
+		if !matches {
+			continue
+		}
+		for woc in spec.without_components {
+			has := w.archetypes[i].mask.test(int(woc.id))!
+			if has {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			arch_indices << i
+		}
+	}
+	ok = true
+	return QueryCursor{
+		world:          unsafe { w }
+		captured_epoch: w.epoch
+		arch_indices:   arch_indices
+		arch_pos:       0
+		row_pos:        0
+		initialized:    true
+	}
 }
 
 // is_valid reports whether q is initialized and matches its world's current structural_epoch.
@@ -345,8 +788,24 @@ pub fn (q &QueryCursor) is_valid() bool {
 
 // next advances to the next matching Entity, returning (Entity{}, false) at end or err_query_invalidated if world mutated.
 pub fn (mut q QueryCursor) next() !(Entity, bool) {
-	_ = q
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.QueryCursor.next not implemented in phase 3 interface')
+	if !q.initialized || q.world == unsafe { nil } || !q.world.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized query cursor')
+	}
+	if q.world.structural_epoch() != q.captured_epoch {
+		return errors.new_literal(err_query_invalidated, .conflict, 'query invalidated by structural world mutation')
+	}
+	for q.arch_pos < q.arch_indices.len {
+		aidx := q.arch_indices[q.arch_pos]
+		arch := &q.world.archetypes[aidx]
+		if q.row_pos < arch.entities.len {
+			ent := arch.entities[q.row_pos]
+			q.row_pos++
+			return ent, true
+		}
+		q.arch_pos++
+		q.row_pos = 0
+	}
+	return Entity{}, false
 }
 
 // destroy frees internal matching archetype indices idempotently under -gc none.
@@ -553,10 +1012,38 @@ mut:
 	initialized bool
 }
 
+fn systems_conflict(a &StoredSystem, b &StoredSystem) bool {
+	for wa in a.writes {
+		for wb in b.writes {
+			if wa.wid == wb.wid && wa.id == wb.id {
+				return true
+			}
+		}
+		for rb in b.reads {
+			if wa.wid == rb.wid && wa.id == rb.id {
+				return true
+			}
+		}
+	}
+	for wb in b.writes {
+		for ra in a.reads {
+			if wb.wid == ra.wid && wb.id == ra.id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // new_schedule creates an empty bounded Schedule from validated ScheduleConfig.
 pub fn new_schedule(cfg ScheduleConfig) !Schedule {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.new_schedule not implemented in phase 3 interface')
+	systems := []StoredSystem{cap: cfg.max_systems}
+	return Schedule{
+		cfg:         cfg
+		systems:     systems
+		initialized: true
+	}
 }
 
 // is_valid reports whether s is initialized.
@@ -566,23 +1053,224 @@ pub fn (s &Schedule) is_valid() bool {
 
 // add_system registers a validated SystemSpec (error-atomic on duplicate name or capacity exceeded).
 pub fn (mut s Schedule) add_system(spec SystemSpec) ! {
-	_ = s
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized schedule')
+	}
 	spec.validate()!
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.add_system not implemented in phase 3 interface')
+	if s.systems.len >= s.cfg.max_systems {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'schedule system capacity exceeded')
+	}
+	for sys in s.systems {
+		if sys.name == spec.name {
+			return errors.new_literal(err_duplicate_component, .conflict, 'duplicate system name')
+		}
+	}
+	mut reads := []ComponentId{len: spec.reads.len, cap: spec.reads.len}
+	for i := 0; i < spec.reads.len; i++ {
+		reads[i] = spec.reads[i]
+	}
+	mut writes := []ComponentId{len: spec.writes.len, cap: spec.writes.len}
+	for i := 0; i < spec.writes.len; i++ {
+		writes[i] = spec.writes[i]
+	}
+	mut after := []string{len: spec.after.len, cap: spec.after.len}
+	for i := 0; i < spec.after.len; i++ {
+		a_name := spec.after[i]
+		after[i] = if a_name == '' { '' } else { a_name.clone() }
+	}
+	s.systems << StoredSystem{
+		name:      spec.name.clone()
+		reads:     reads
+		writes:    writes
+		after:     after
+		run_fn:    spec.run_fn
+		user_data: spec.user_data
+	}
 }
 
 // compile validates dependencies, rejects cycles, separates write conflicts, and returns a SchedulePlan.
 pub fn (s &Schedule) compile() !SchedulePlan {
-	_ = s
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.Schedule.compile not implemented in phase 3 interface')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized schedule')
+	}
+	n := s.systems.len
+	if n == 0 {
+		return SchedulePlan{
+			stages:      [][]string{}
+			initialized: true
+		}
+	}
+	mut succs := [][]int{len: n, cap: n}
+	for i := 0; i < n; i++ {
+		unsafe { succs[i].flags.set(.noslices) }
+	}
+	mut indeg := []int{len: n, cap: n}
+	mut done := []bool{len: n, cap: n}
+	mut level := []int{cap: n}
+	mut stages := [][]string{cap: n}
+	mut ok := false
+	defer {
+		for i := 0; i < succs.len; i++ {
+			if succs[i].cap > 0 {
+				unsafe { succs[i].free() }
+			}
+		}
+		succs.clear()
+		unsafe {
+			succs.free()
+			indeg.free()
+			done.free()
+			level.free()
+		}
+		if !ok {
+			for i := 0; i < stages.len; i++ {
+				if stages[i].cap > 0 {
+					unsafe { stages[i].free() }
+				}
+			}
+			stages.clear()
+			unsafe { stages.free() }
+		}
+	}
+	for i := 0; i < n; i++ {
+		for dep_name in s.systems[i].after {
+			mut dep_idx := -1
+			for j := 0; j < n; j++ {
+				if s.systems[j].name == dep_name {
+					dep_idx = j
+					break
+				}
+			}
+			if dep_idx < 0 {
+				return errors.new_literal(err_not_found, .not_found, 'after dependency system not found')
+			}
+			mut already := false
+			for existing in succs[dep_idx] {
+				if existing == i {
+					already = true
+					break
+				}
+			}
+			if !already {
+				succs[dep_idx] << i
+				indeg[i]++
+			}
+		}
+	}
+	mut visited := 0
+	for {
+		level.clear()
+		for i := 0; i < n; i++ {
+			if !done[i] && indeg[i] == 0 {
+				level << i
+			}
+		}
+		if level.len == 0 {
+			break
+		}
+		for u in level {
+			done[u] = true
+			visited++
+			for v in succs[u] {
+				indeg[v]--
+			}
+		}
+		if s.cfg.conflict_policy == .reject_undeclared_conflict {
+			for p := 0; p < level.len; p++ {
+				for q := p + 1; q < level.len; q++ {
+					if systems_conflict(&s.systems[level[p]], &s.systems[level[q]]) {
+						return errors.new_literal(err_access_conflict, .conflict, 'undeclared component access conflict in schedule')
+					}
+				}
+			}
+			mut stage_names := []string{cap: level.len}
+			for u in level {
+				sname := s.systems[u].name
+				stage_names << if sname == '' { '' } else { sname.clone() }
+			}
+			stages << stage_names
+		} else {
+			mut cur_indices := []int{cap: level.len}
+			mut cur_names := []string{cap: level.len}
+			for u in level {
+				mut has_conflict := false
+				for prev in cur_indices {
+					if systems_conflict(&s.systems[prev], &s.systems[u]) {
+						has_conflict = true
+						break
+					}
+				}
+				if has_conflict {
+					stages << cur_names
+					cur_indices.clear()
+					cur_names = []string{cap: level.len}
+				}
+				cur_indices << u
+				sname := s.systems[u].name
+				cur_names << if sname == '' { '' } else { sname.clone() }
+			}
+			if cur_names.len > 0 {
+				stages << cur_names
+			} else if cur_names.cap > 0 {
+				unsafe { (&array(&cur_names)).free() }
+			}
+			unsafe { cur_indices.free() }
+		}
+	}
+	if visited < n {
+		return errors.new_literal(err_cycle_detected, .conflict, 'dependency cycle detected in schedule')
+	}
+	ok = true
+	return SchedulePlan{
+		stages:      stages
+		initialized: true
+	}
 }
 
 // run validates all component world bindings, compiles, and executes all stages deterministically against w.
 pub fn (s &Schedule) run(mut ctx bctx.Context, mut w World) !RunStats {
-	_ = s
-	_ = ctx
-	_ = w
-	return errors.new_literal(err_uninitialized, .unavailable, 'ecs.Schedule.run not implemented in phase 3 interface')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized schedule')
+	}
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized context')
+	}
+	if !w.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized world')
+	}
+	for sys in s.systems {
+		for r in sys.reads {
+			_ = w.validate_component(r)!
+		}
+		for wr in sys.writes {
+			_ = w.validate_component(wr)!
+		}
+	}
+	mut plan := s.compile()!
+	defer {
+		plan.destroy()
+	}
+	mut sys_executed := 0
+	for st_idx := 0; st_idx < plan.stages.len; st_idx++ {
+		for i := 0; i < plan.stages[st_idx].len; i++ {
+			ctx.check() or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_canceled, .canceled, 'schedule run canceled')
+			}
+			sys_name := plan.stages[st_idx][i]
+			for sys in s.systems {
+				if sys.name == sys_name {
+					sys.run_fn(mut ctx, mut w, sys.user_data)!
+					sys_executed++
+					break
+				}
+			}
+		}
+	}
+	return RunStats{
+		stages_executed:  plan.stages.len
+		systems_executed: sys_executed
+	}
 }
 
 // destroy frees all stored systems idempotently under -gc none.
