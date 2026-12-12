@@ -1157,3 +1157,69 @@ fn test_phase4_fixes_rights_outcomes_prefix_and_native_scratch() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_parse_manifest_requested_mounts_valid_and_rejected() ! {
+	art := [u8(11), 22, 33, 44]
+	defer {
+		unsafe { art.free() }
+	}
+	dig := inspect.sha256_bytes(art)
+	hex := dig.hex()!
+	defer {
+		unsafe { hex.free() }
+	}
+
+	valid_js := '{"id":"plug.mounts","version":{"major":1,"minor":0,"patch":0},"abi":{"major":1,"minor":0,"patch":0,"layout_hash":4660},"trust":"untrusted_sandboxed","artifact_sha256":"${hex}","required_backend":"os_process_cgroups","requested_hostcalls":["log"],"requested_mounts":[{"host_path":"/srv/data","guest_path":"/mnt/data","mode":"read_only"}],"needs_network":false,"required_rights":4}'
+	valid_raw := valid_js.bytes()
+	defer {
+		unsafe {
+			valid_raw.free()
+			valid_js.free()
+		}
+	}
+	mut m := parse_manifest(valid_raw, 4096)!
+	defer {
+		m.destroy()
+	}
+	assert m.requested_mounts.len == 1
+	assert m.requested_mounts[0].host_path == '/srv/data'
+	assert m.requested_mounts[0].guest_path == '/mnt/data'
+	assert m.requested_mounts[0].mode == .read_only
+
+	mut cloned := m.clone()!
+	defer {
+		cloned.destroy()
+	}
+	assert cloned.requested_mounts.len == 1
+	assert cloned.requested_mounts[0].host_path == '/srv/data'
+
+	bad_mode_js := '{"id":"plug.badmount","version":{"major":1,"minor":0,"patch":0},"abi":{"major":1,"minor":0,"patch":0,"layout_hash":4660},"trust":"untrusted_sandboxed","artifact_sha256":"${hex}","required_backend":"os_process_cgroups","requested_mounts":[{"host_path":"/srv/data","guest_path":"/mnt/data","mode":"invalid_mode"}],"required_rights":4}'
+	bad_mode_raw := bad_mode_js.bytes()
+	defer {
+		unsafe {
+			bad_mode_raw.free()
+			bad_mode_js.free()
+		}
+	}
+	if _ := parse_manifest(bad_mode_raw, 4096) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_manifest
+		errors.destroy_error(err)
+	}
+
+	bad_path_js := '{"id":"plug.badpath","version":{"major":1,"minor":0,"patch":0},"abi":{"major":1,"minor":0,"patch":0,"layout_hash":4660},"trust":"untrusted_sandboxed","artifact_sha256":"${hex}","required_backend":"os_process_cgroups","requested_mounts":[{"host_path":"/srv/../etc","guest_path":"/mnt/data","mode":"read_only"}],"required_rights":4}'
+	bad_path_raw := bad_path_js.bytes()
+	defer {
+		unsafe {
+			bad_path_raw.free()
+			bad_path_js.free()
+		}
+	}
+	if _ := parse_manifest(bad_path_raw, 4096) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_manifest
+		errors.destroy_error(err)
+	}
+}

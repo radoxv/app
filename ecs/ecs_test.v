@@ -560,3 +560,62 @@ fn test_schedule_compile_fanout_no_leak() {
 	assert (plan.stage_len(0) or { panic('stage 0') }) == 1
 	assert (plan.stage_len(1) or { panic('stage 1') }) == 12
 }
+
+struct CancelCount {
+mut:
+	calls int
+}
+
+fn sys_count_cancel(mut ctx bctx.Context, mut w World, user_data voidptr) ! {
+	_ = ctx
+	_ = w
+	mut c := unsafe { &CancelCount(user_data) }
+	c.calls++
+}
+
+fn test_schedule_run_canceled_context_fails_closed() {
+	mut w := new_world(WorldConfig{
+		max_entities:   8
+		max_components: 4
+		max_archetypes: 4
+		wrap_policy:    .retire_slot
+	}) or { panic('new_world') }
+	defer {
+		w.destroy()
+	}
+	mut sched := new_schedule(ScheduleConfig{
+		max_systems:     4
+		conflict_policy: .serialize_deterministic
+	}) or { panic('new_schedule') }
+	defer {
+		sched.destroy()
+	}
+	mut cnt := &CancelCount{}
+	defer {
+		unsafe { free(cnt) }
+	}
+	sched.add_system(SystemSpec{
+		name:      's1'
+		run_fn:    sys_count_cancel
+		user_data: cnt
+	}) or { panic('add system') }
+
+	mut root := bctx.background()
+	defer {
+		root.destroy()
+	}
+	mut cctx, mut cancel := bctx.with_cancel_bounded(mut root, 4, 4) or { panic('with_cancel') }
+	defer {
+		cancel.close()
+		cctx.destroy()
+	}
+	cancel.cancel()
+	if _ := sched.run(mut cctx, mut w) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		assert errors.category_of(err) == .canceled
+		errors.destroy_error(err)
+	}
+	assert cnt.calls == 0
+}

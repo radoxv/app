@@ -555,3 +555,47 @@ fn test_window_reentrant_close_returns_err_closed() ! {
 	assert adapter.reentrant_err == err_closed
 	assert win.health_status() == app.HealthStatus.unhealthy
 }
+
+fn test_window_poll_event_canceled_context_fails_closed() ! {
+	mut adapter := FakeWinAdapter{
+		tid: 77
+	}
+	mut win := open_window(WindowConfig{
+		title:      'cancel-check'
+		viewport:   Rect{
+			width:  320
+			height: 240
+		}
+		max_events: 8
+	}, WindowAdapterRef{
+		self:         &adapter
+		name:         'fake'
+		poll_fn:      fake_poll
+		present_fn:   fake_present
+		thread_id_fn: fake_tid
+		close_fn:     fake_close
+	})!
+	defer {
+		win.destroy()
+	}
+
+	mut root := bctx.background()
+	defer {
+		root.destroy()
+	}
+	mut cctx, mut cancel := bctx.with_cancel_bounded(mut root, 4, 4)!
+	defer {
+		cancel.close()
+		cctx.destroy()
+	}
+	cancel.cancel()
+
+	if _, _ := win.poll_event(mut cctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		assert errors.category_of(err) == .canceled
+		errors.destroy_error(err)
+	}
+	assert win.health_status() == app.HealthStatus.healthy
+}
