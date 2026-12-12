@@ -1,0 +1,111 @@
+drift = "0.3"
+id = "app-ui"
+intent = "Verify app.ui: fail-closed ViewConfig and A11yProps WCAG validation, pure state-backed model reducer effect separation, deterministic row/column layout containment, retained render cache reuse, keyboard FocusManager traversal skipping disabled controls, and strict Window UI thread affinity."
+
+[use]
+profile = "app-api@1"
+
+[scope]
+surface = "app.ui"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["ui/*.v"]
+
+[cases.zero-view-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "ui_zero_config"
+then.ok = false
+then.error_code = "160101"
+then.category = "invalid_input"
+
+[cases.interactive-button-without-accessible-label-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ui_missing_a11y_label"
+then.ok = false
+then.error_code = "160110"
+then.category = "invalid_input"
+
+[cases.duplicate-node-id-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "ui_duplicate_node"
+then.ok = false
+then.error_code = "160106"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.deterministic-column-layout-and-parent-containment]
+at = ["unit"]
+writes = []
+when.operation = "ui_column_layout"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "10,10,180,30;10,48,180,30"
+
+[cases.grapheme-content-sizing-measures-multibyte-text]
+at = ["unit"]
+writes = []
+when.operation = "ui_grapheme_content_size"
+then.ok = true
+then.error_code = ""
+then.int_output = 32
+then.int_secondary = 16
+
+[cases.retained-render-reuses-cache-until-tree-mutates]
+at = ["unit"]
+writes = []
+when.operation = "ui_retained_cache"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 1
+
+[cases.focus-manager-orders-by-tab-index-and-skips-disabled]
+at = ["unit"]
+writes = []
+when.operation = "ui_focus_traversal"
+then.ok = true
+then.error_code = ""
+then.text_output = "3,2,3,2"
+
+[cases.pure-model-update-forwards-required-invariant-and-emits-effects]
+at = ["unit"]
+writes = []
+when.operation = "ui_pure_model_update"
+then.ok = true
+then.error_code = ""
+then.int_output = 42
+then.int_secondary = 1
+then.bool_output = true
+then.text_output = "save_settings"
+
+[cases.missing-window-adapter-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "ui_missing_adapter"
+then.ok = false
+then.error_code = "160108"
+then.category = "unavailable"
+
+[cases.cross-thread-window-call-fails-thread-affinity]
+at = ["unit"]
+writes = []
+when.operation = "ui_thread_affinity_violation"
+then.ok = false
+then.error_code = "160104"
+then.category = "conflict"
+
+[cases.window-reports-honest-no-builtin-backend-and-health]
+at = ["unit"]
+writes = []
+when.operation = "ui_window_epistemic_health"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.status = "healthy->unhealthy"

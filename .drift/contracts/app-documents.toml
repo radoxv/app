@@ -1,0 +1,113 @@
+drift = "0.3"
+id = "app-documents"
+intent = "Verify app.documents: fail-closed OpenConfig and CoordSpace validation, bounded byte and file ingestion without os.stat, valid page indexing, explicit layout SpanBox coordinates in plain_text/markdown_structured/json_pages and FormatAdapterRef, and deterministic UTF-8-boundary-preserving overlapping grapheme and search.analyzer token chunking."
+
+[use]
+profile = "app-api@1"
+
+[scope]
+surface = "app.documents"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["documents/*.v"]
+
+[cases.zero-open-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "doc_zero_config"
+then.ok = false
+then.error_code = "160501"
+then.category = "invalid_input"
+
+[cases.input-exceeding-max-input-bytes-rejected]
+at = ["unit"]
+writes = []
+when.operation = "doc_input_exceeds_bound"
+then.ok = false
+then.error_code = "160506"
+then.category = "limit_exceeded"
+
+[cases.plain-text-form-feed-splits-pages-and-validates-bounds]
+at = ["unit"]
+writes = []
+when.operation = "doc_plain_text_pages"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = false
+then.text_output = "Page two"
+
+[cases.out-of-bounds-page-index-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "doc_page_oob"
+then.ok = false
+then.error_code = "160505"
+then.category = "invalid_input"
+
+[cases.json-pages-extracts-explicit-coord-space-and-span-boxes]
+at = ["unit"]
+writes = []
+when.operation = "doc_json_pages_coords"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "Title"
+then.bool_output = true
+
+[cases.json-pages-rejects-span-box-outside-page-bounds]
+at = ["unit"]
+writes = []
+when.operation = "doc_json_span_oob"
+then.ok = false
+then.error_code = "160505"
+then.category = "invalid_input"
+
+[cases.custom-format-adapter-builds-validated-document]
+at = ["unit"]
+writes = []
+when.operation = "doc_custom_adapter"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.text_output = "adapted-span"
+
+[cases.chunker-rejects-overlap-ge-window-size]
+at = ["unit"]
+writes = []
+when.operation = "doc_chunker_invalid_overlap"
+then.ok = false
+then.error_code = "160501"
+then.category = "invalid_input"
+
+[cases.grapheme-chunker-preserves-utf8-boundaries-and-exact-overlap]
+at = ["unit"]
+writes = []
+when.operation = "doc_chunker_grapheme"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.bool_output = true
+then.text_output = "é😊a|aβc|cδ"
+
+[cases.token-chunker-uses-search-analyzer-windows-with-offsets]
+at = ["unit"]
+writes = []
+when.operation = "doc_chunker_token"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.bool_output = true
+
+[cases.bounded-file-open-reads-exact-bytes-and-rejects-oversized-file]
+at = ["unit"]
+writes = []
+when.operation = "doc_bounded_file_open"
+then.ok = true
+then.error_code = ""
+then.int_output = 10
+then.text_output = "hello file"
+then.status = "valid_ok|oversize_160506"

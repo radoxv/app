@@ -1,0 +1,113 @@
+drift = "0.3"
+id = "app-core"
+intent = "Verify root module app: fail-closed AppConfig and ServiceRef validation, ordered init/start with reverse rollback on partial init or start failure, deadline-clamped reverse shutdown, unconditional run() cleanup, distinct liveness vs readiness health semantics, and zero global service locator."
+
+[use]
+profile = "app-api@1"
+
+[scope]
+surface = "app"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["app.v"]
+
+[cases.zero-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "app_zero_config"
+then.ok = false
+then.error_code = "160001"
+then.category = "invalid_input"
+
+[cases.service-without-stop-fn-rejected]
+at = ["unit"]
+writes = []
+when.operation = "app_invalid_service"
+then.ok = false
+then.error_code = "160001"
+then.category = "invalid_input"
+
+[cases.duplicate-service-name-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "app_duplicate_service"
+then.ok = false
+then.error_code = "160004"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.forward-init-start-and-reverse-stop-order]
+at = ["unit"]
+writes = []
+when.operation = "app_lifecycle_order"
+then.ok = true
+then.error_code = ""
+then.text_output = "iA,iB,sA,sB,xB,xA"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.partial-init-failure-rolls-back-prior-services-in-reverse]
+at = ["unit"]
+writes = []
+when.operation = "app_init_rollback"
+then.ok = false
+then.error_code = "160008"
+then.category = "unavailable"
+then.text_output = "iA,iB,iC_fail,xB,xA"
+then.int_output = 2
+
+[cases.partial-start-failure-rolls-back-all-initialized-services-in-reverse]
+at = ["unit"]
+writes = []
+when.operation = "app_start_rollback"
+then.ok = false
+then.error_code = "160008"
+then.category = "unavailable"
+then.text_output = "iA,iB,iC,sA,sB_fail,xC,xB,xA"
+then.int_output = 3
+
+[cases.readiness-unhealthy-before-start-while-liveness-healthy]
+at = ["unit"]
+writes = []
+when.operation = "app_health_before_start"
+then.ok = true
+then.error_code = ""
+then.status = "liveness:healthy|readiness:unhealthy"
+
+[cases.health-probes-distinguish-liveness-and-readiness-while-running]
+at = ["unit"]
+writes = []
+when.operation = "app_health_while_running"
+then.ok = true
+then.error_code = ""
+then.status = "liveness:healthy|readiness:degraded"
+then.int_output = 1
+
+[cases.run-propagates-work-error-and-executes-reverse-stop]
+at = ["unit"]
+writes = []
+when.operation = "app_run_work_failure_cleanup"
+then.ok = false
+then.error_code = "990001"
+then.category = "conflict"
+then.text_output = "sA,sB,work_fail,xB,xA"
+
+[cases.canceled-context-aborts-start-before-services]
+at = ["unit"]
+writes = []
+when.operation = "app_start_canceled"
+then.ok = false
+then.error_code = "160010"
+then.category = "canceled"
+then.int_output = 0
+
+[cases.unset-probe-kind-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "app_unset_probe"
+then.ok = false
+then.error_code = "160003"
+then.category = "invalid_input"

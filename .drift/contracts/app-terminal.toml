@@ -1,0 +1,114 @@
+drift = "0.3"
+id = "app-terminal"
+intent = "Verify app.terminal: fail-closed TerminalCaps honoring NO_COLOR/non-TTY/JSON, CLI argument parsing with strict stdout/stderr separation and stable POSIX exit codes, Unicode East Asian and combining display_width, width-bounded text and JSON Table rendering, diff-rendering Screen, and silent/rate-limited Progress."
+
+[use]
+profile = "app-api@1"
+
+[scope]
+surface = "app.terminal"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["terminal/*.v"]
+
+[cases.zero-terminal-caps-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "term_zero_caps"
+then.ok = false
+then.error_code = "160201"
+then.category = "invalid_input"
+
+[cases.no-color-and-non-tty-force-disabled-color]
+at = ["unit"]
+writes = []
+when.operation = "term_effective_color_policy"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.cli-valid-command-writes-data-to-stdout-only]
+at = ["unit"]
+writes = []
+when.operation = "term_cli_valid_run"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.text_output = "count=7"
+then.int_secondary = 0
+
+[cases.cli-unknown-flag-writes-only-to-stderr-with-exit-usage]
+at = ["unit"]
+writes = []
+when.operation = "term_cli_unknown_flag_run"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 0
+then.bool_output = true
+
+[cases.cli-parse-unknown-command-fails-with-stable-code]
+at = ["unit"]
+writes = []
+when.operation = "term_cli_unknown_command_parse"
+then.ok = false
+then.error_code = "160204"
+then.category = "invalid_input"
+
+[cases.unicode-display-width-cjk-wide-and-combining-marks]
+at = ["unit"]
+writes = []
+when.operation = "term_display_width_unicode"
+then.ok = true
+then.error_code = ""
+then.int_output = 6
+then.int_secondary = 1
+
+[cases.invalid-utf8-display-width-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "term_display_width_invalid_utf8"
+then.ok = false
+then.error_code = "160211"
+then.category = "invalid_input"
+
+[cases.table-human-respects-width-and-json-mode-emits-valid-json]
+at = ["unit"]
+writes = []
+when.operation = "term_table_human_and_json"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.screen-diff-renders-changes-then-zero-bytes-unchanged-and-no-ansi-under-no-color]
+at = ["unit"]
+writes = []
+when.operation = "term_screen_diff_idempotent"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 0
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.progress-silent-in-json-machine-and-non-tty-modes]
+at = ["unit"]
+writes = []
+when.operation = "term_progress_silent_machine"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.int_output = 0
+
+[cases.progress-rate-limits-interactive-redraws-on-manual-clock]
+at = ["unit"]
+writes = []
+when.operation = "term_progress_rate_limit"
+then.ok = true
+then.error_code = ""
+then.text_output = "1,0,1,1"

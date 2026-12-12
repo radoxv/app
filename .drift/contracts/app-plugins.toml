@@ -1,0 +1,109 @@
+drift = "0.3"
+id = "app-plugins"
+intent = "Verify app.plugins: fail-closed Manifest JSON schema validation, SemVer and codec.interop.AbiVersion enforcement, SHA-256 artifact digest binding (distinct err_digest_mismatch), mandatory security.sandbox.Sandbox isolation for untrusted plugins (never dlopen as sandbox and never labeling a mock provider as OS-enforced), double opt-in NativeTrustAck for trusted native plugins, EntryRule capability checks with zero provider calls on denial, and cascading capability revocation with zero orphan callbacks on unload."
+
+[use]
+profile = "app-api@1"
+
+[scope]
+surface = "app.plugins"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["plugins/*.v"]
+
+[cases.zero-manifest-and-unset-trust-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "plug_unset_trust"
+then.ok = false
+then.error_code = "160603"
+then.category = "invalid_input"
+
+[cases.manifest-json-rejects-duplicate-keys]
+at = ["unit"]
+writes = []
+when.operation = "plug_json_duplicate_key"
+then.ok = false
+then.error_code = "160603"
+then.category = "invalid_input"
+
+[cases.missing-sandbox-provider-fails-closed-no-dlopen-fallback]
+at = ["unit"]
+writes = []
+when.operation = "plug_missing_sandbox_provider"
+then.ok = false
+then.error_code = "160607"
+then.category = "unavailable"
+
+[cases.incompatible-abi-version-rejected-at-load]
+at = ["unit"]
+writes = []
+when.operation = "plug_abi_incompatible"
+then.ok = false
+then.error_code = "160604"
+then.category = "conflict"
+
+[cases.plugin-below-min-semver-rejected-at-load]
+at = ["unit"]
+writes = []
+when.operation = "plug_version_too_old"
+then.ok = false
+then.error_code = "160605"
+then.category = "conflict"
+
+[cases.artifact-digest-mismatch-rejected-with-corrupt-code]
+at = ["unit"]
+writes = []
+when.operation = "plug_digest_mismatch"
+then.ok = false
+then.error_code = "160618"
+then.category = "corrupt"
+
+[cases.untrusted-manifest-denied-native-load]
+at = ["unit"]
+writes = []
+when.operation = "plug_untrusted_native_denied"
+then.ok = false
+then.error_code = "160606"
+then.category = "conflict"
+
+[cases.sandboxed-plugin-runs-mock-honestly-and-os-required-rejects-mock]
+at = ["unit"]
+writes = []
+when.operation = "plug_sandboxed_call_ok"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+then.text_output = "test-mock-sandbox"
+
+[cases.disallowed-entry-rejected-before-provider-invocation]
+at = ["unit"]
+writes = []
+when.operation = "plug_entry_denied"
+then.ok = false
+then.error_code = "160609"
+then.category = "conflict"
+then.bool_output = false
+
+[cases.capability-scope-or-right-violation-denied-before-provider-invocation]
+at = ["unit"]
+writes = []
+when.operation = "plug_capability_denied"
+then.ok = false
+then.error_code = "160608"
+then.category = "conflict"
+then.bool_output = false
+
+[cases.unload-revokes-capabilities-cleans-up-and-blocks-subsequent-calls]
+at = ["unit"]
+writes = []
+when.operation = "plug_unload_revokes_and_blocks"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+then.status = "160612"

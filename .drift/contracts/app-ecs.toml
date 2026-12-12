@@ -1,0 +1,110 @@
+drift = "0.3"
+id = "app-ecs"
+intent = "Verify app.ecs: fail-closed WorldConfig and ComponentDesc validation, generational Entity handles rejecting stale and cross-world lookups, SoA archetype migration and component byte preservation, QueryCursor filtering with immediate invalidation on structural mutation, and cycle-checked conflict-aware deterministic Schedule compilation and execution."
+
+[use]
+profile = "app-api@1"
+
+[scope]
+surface = "app.ecs"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["ecs/*.v"]
+
+[cases.zero-world-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "ecs_zero_config"
+then.ok = false
+then.error_code = "160401"
+then.category = "invalid_input"
+
+[cases.non-power-of-two-component-align-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ecs_invalid_align"
+then.ok = false
+then.error_code = "160401"
+then.category = "invalid_input"
+
+[cases.stale-despawned-entity-returns-none-and-rejects-checked-ops]
+at = ["unit"]
+writes = []
+when.operation = "ecs_stale_entity"
+then.ok = false
+then.error_code = "160406"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.cross-world-entity-and-component-id-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ecs_cross_world_handle"
+then.ok = false
+then.error_code = "160407"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.component-size-mismatch-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "ecs_size_mismatch"
+then.ok = false
+then.error_code = "160412"
+then.category = "invalid_input"
+then.bool_output = false
+
+[cases.archetype-migration-preserves-existing-component-bytes]
+at = ["unit"]
+writes = []
+when.operation = "ecs_archetype_migration"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 2
+
+[cases.query-filters-with-and-without-components-exact-set-no-dups]
+at = ["unit"]
+writes = []
+when.operation = "ecs_query_filter"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.text_output = "0,2"
+
+[cases.query-invalidated-immediately-on-structural-mutation]
+at = ["unit"]
+writes = []
+when.operation = "ecs_query_invalidated"
+then.ok = false
+then.error_code = "160408"
+then.category = "conflict"
+
+[cases.schedule-rejects-dependency-cycle]
+at = ["unit"]
+writes = []
+when.operation = "ecs_schedule_cycle"
+then.ok = false
+then.error_code = "160410"
+then.category = "conflict"
+
+[cases.schedule-separates-write-conflicts-into-deterministic-stages]
+at = ["unit"]
+writes = []
+when.operation = "ecs_schedule_conflict_stages"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "sys_a,sys_b"
+
+[cases.schedule-rejects-undeclared-conflict-under-strict-policy]
+at = ["unit"]
+writes = []
+when.operation = "ecs_schedule_strict_conflict"
+then.ok = false
+then.error_code = "160409"
+then.category = "conflict"
