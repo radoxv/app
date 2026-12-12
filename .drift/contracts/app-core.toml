@@ -111,3 +111,9 @@ when.operation = "app_unset_probe"
 then.ok = false
 then.error_code = "160003"
 then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:ed0434c5563d"
+assurance_ref = "dr2a:ce0a41bbfffe"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T16:31:46Z

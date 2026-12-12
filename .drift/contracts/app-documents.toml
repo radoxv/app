@@ -111,3 +111,9 @@ then.error_code = ""
 then.int_output = 10
 then.text_output = "hello file"
 then.status = "valid_ok|oversize_160506"
+
+[approval]
+behavior_ref = "dr2b:7444aa3d1e27"
+assurance_ref = "dr2a:57fde9583f9c"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T16:31:46Z

@@ -112,3 +112,9 @@ when.operation = "term_progress_rate_limit"
 then.ok = true
 then.error_code = ""
 then.text_output = "1,0,1,1"
+
+[approval]
+behavior_ref = "dr2b:ad5959d49c71"
+assurance_ref = "dr2a:01675290b088"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T16:31:46Z

@@ -108,3 +108,9 @@ when.operation = "ecs_schedule_strict_conflict"
 then.ok = false
 then.error_code = "160409"
 then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:ff2bf811a648"
+assurance_ref = "dr2a:81a8864fed07"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T16:31:46Z
