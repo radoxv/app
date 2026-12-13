@@ -34,6 +34,7 @@ remains strictly unchanged).
   - Pure SDF helpers: `smoothstep`, `box_distance`, `clamp_disjoint_rects`
   - `SoftwareRasterizer` (`new_software_rasterizer`, `is_valid`, `config`, `clip_push`, `clip_pop`, `clip_depth`, `current_clip`, `rasterize_box`, `render_frame`, `render_frame_damaged`, `render_list`, `destroy`)
 - Headless window adapter (`raster/adapter.v`): `SoftwareAdapterConfig` (`validate`), `SoftwareWindowAdapter` (`new_software_window_adapter`, `adapter_ref`, `push_event`, `surface`, `presented_frames`, `damaged_frames`, `last_report`, `set_thread_id`, `destroy`)
+- Zero-alloc multi-rect damage planner (`raster/damage.v`): `DamageConfig` (`validate`, explicit `history_depth` 1..4, `max_raw_rects`, `max_split_rects`, `max_output_rects`, `full_redraw_area_permille` 1..1000), `PaintBounds` (`validate`, `paint_style_digest`, `paint_bounds_from_cmd`, `visual_bounds_in_viewport`), `DamageFrameContext`, `DamageSummary`, `DamageTracker` (`new_damage_tracker`, `plan_damage_into`, `commit_presented`, `invalidate`, `resize`, `committed_count`, `destroy`)
 
 ## Honest Scope Boundaries & Ownership (`-gc none`)
 
