@@ -14,7 +14,7 @@ dependency graph.
 | 0 | `app.ecs` | `ecs` | `160400..160499` | Generational `Entity` handles, SoA archetype tables, mutation-invalidated `QueryCursor`, cycle-checked conflict-aware `Schedule` |
 | 0 | `app.documents` | `documents` | `160500..160599` | Bounded document ingestion (`plain_text`, `markdown_structured`, `json_pages`, `FormatAdapterRef`), explicit `CoordSpace` & `TextSpan`, grapheme/token `Chunker` |
 | 0 | `app.plugins` | `plugins` | `160600..160699` | Versioned plugin `Manifest`, SemVer & C ABI compatibility, mandatory `security.sandbox.Sandbox` isolation for untrusted plugins, per-call capabilities, cascading unload revocation |
-| 1 | `app.ui` | `ui` | `160100..160199` | Pure `state`-backed model reducer separation, WCAG accessibility validation, keyboard `FocusManager`, deterministic row/column layout, immediate/retained `RenderList`, thread-affinity `Window` adapter |
+| 1 | `app.ui` | `ui` | `160100..160199` | Pure `state`-backed model reducer separation, WCAG accessibility & contrast validation, hierarchical keyboard `FocusManager` + `ModalFocusTrap`, deterministic $O(N)$ row/column layout (`LayoutWorkspace`/`RenderFrameView`), immediate/retained `RenderList`, `ImePreedit`, pure closed-form motion & OKLab/OKLCH color math (`+math`), thread-affinity `Window` adapter |
 | 1 | `app.terminal` | `terminal` | `160200..160299` | Explicit `TerminalCaps` (`NO_COLOR`, non-TTY, JSON), `Cli` parser with stdout/stderr separation, Unicode `display_width()`, `Table`, diff-rendering `Screen`, rate-limited `Progress` |
 
 Note on module naming: `app.terminal` uses directory `terminal/` rather than

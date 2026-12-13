@@ -31,6 +31,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'base.context',
         'base.errors',
         'codec.text',
+        'math',
         'memory',
         'state',
         'sync',
