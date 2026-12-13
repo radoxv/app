@@ -5,6 +5,7 @@ import app.ui
 import base.context as bctx
 import base.errors
 import drift_v
+import math
 import state
 import x.json2
 
@@ -36,19 +37,30 @@ fn ui_drift_invariant(m &UiDriftModel, user_data voidptr) ! {
 
 struct UiDriftWin {
 mut:
-	tid u64 = 101
+	tid            u64 = 101
+	poll_calls     int
+	present_calls  int
+	emit_on_second bool
 }
 
 fn ui_drift_poll(self voidptr, mut ctx bctx.Context, mut out_event ui.UiEvent) !bool {
-	_ = self
 	_ = ctx
-	_ = out_event
+	mut wd := unsafe { &UiDriftWin(self) }
+	wd.poll_calls++
+	if wd.emit_on_second && wd.poll_calls == 2 {
+		out_event = ui.UiEvent{
+			kind:      .scroll_wheel
+			scroll_dy: -12
+		}
+		return true
+	}
 	return false
 }
 
 fn ui_drift_present(self voidptr, frame &ui.RenderList) ! {
-	_ = self
 	_ = frame
+	mut wd := unsafe { &UiDriftWin(self) }
+	wd.present_calls++
 }
 
 fn ui_drift_tid(self voidptr) u64 {
@@ -427,6 +439,339 @@ fn run_app_ui_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			h2 := w.health_status()
 			status = '${health_str(h1)}->${health_str(h2)}'
 		}
+		'ui_paint_style_invalid' {
+			mut v := ui.new_view(ui.ViewConfig{
+				max_nodes:         4
+				render_mode:       .immediate
+				glyph_cell_width:  8
+				glyph_cell_height: 16
+				max_text_bytes:    64
+			})!
+			defer {
+				v.destroy()
+			}
+			if _ := v.add_node(ui.NodeSpec{
+				id:        1
+				direction: .column
+				align:     .stretch
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fill }
+				a11y:      ui.A11yProps{ role: .window, label: 'w' }
+				style:     ui.PaintStyle{
+					border_width_px: -1
+					has_style:       true
+				}
+			}) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(v.node_count())
+		}
+		'ui_layout_workspace_render_into' {
+			mut v := ui.new_view(ui.ViewConfig{
+				max_nodes:         4
+				render_mode:       .immediate
+				glyph_cell_width:  8
+				glyph_cell_height: 16
+				max_text_bytes:    64
+			})!
+			defer {
+				v.destroy()
+			}
+			v.add_node(ui.NodeSpec{
+				id:        1
+				direction: .column
+				align:     .stretch
+				padding:   4
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fill }
+				a11y:      ui.A11yProps{ role: .window, label: 'w' }
+				style:     ui.PaintStyle{
+					fill_rgba:  0x112233ff
+					opacity_u8: 255
+					has_style:  true
+				}
+			})!
+			v.add_node(ui.NodeSpec{
+				id:        2
+				parent_id: 1
+				direction: .row
+				align:     .start
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fixed, value: 24 }
+				a11y:      ui.A11yProps{ role: .button, label: 'ok' }
+			})!
+			vp := ui.Rect{
+				x:      0
+				y:      0
+				width:  100
+				height: 80
+			}
+			mut ws := ui.new_layout_workspace(4)!
+			defer {
+				ws.destroy()
+			}
+			frame := v.render_into(vp, mut ws)!
+			cmd0 := frame.at(0)!
+			mut lr := v.compute_layout(vp)!
+			defer {
+				lr.destroy()
+			}
+			r2_ws := ws.rect_at(1)!
+			r2_lr := lr.rect_of(2) or { ui.Rect{} }
+			bool_out = frame.is_valid() && cmd0.style.has_style
+				&& cmd0.style.fill_rgba == 0x112233ff
+			int_out = i64(frame.len())
+
+			mut small_ws := ui.new_layout_workspace(1)!
+			defer {
+				small_ws.destroy()
+			}
+			if _ := v.compute_layout_into(vp, mut small_ws) {
+				int_sec = 0
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = r2_ws == r2_lr && small_ws.node_count() == 0
+		}
+		'ui_window_poll_event_into' {
+			mut wd := UiDriftWin{
+				tid:            101
+				emit_on_second: true
+			}
+			mut w := ui.open_window(ui.WindowConfig{
+				title:      'w'
+				viewport:   ui.Rect{ width: 64, height: 64 }
+				max_events: 4
+			}, ui.WindowAdapterRef{
+				self:         &wd
+				name:         'fake'
+				poll_fn:      ui_drift_poll
+				present_fn:   ui_drift_present
+				thread_id_fn: ui_drift_tid
+				close_fn:     ui_drift_close
+			})!
+			defer {
+				w.destroy()
+			}
+			mut bctx_val := bctx.background()
+			defer {
+				bctx_val.destroy()
+			}
+			mut out_ev := ui.UiEvent{
+				kind:     .key_down
+				key_code: 99
+			}
+			has1 := w.poll_event_into(mut bctx_val, mut out_ev)!
+			preserved := !has1 && out_ev.kind == .key_down && out_ev.key_code == 99
+			has2 := w.poll_event_into(mut bctx_val, mut out_ev)!
+			bool_out = preserved && has2 && out_ev.kind == .scroll_wheel
+			int_out = i64(out_ev.scroll_dy)
+
+			mut v := ui.new_view(ui.ViewConfig{
+				max_nodes:         4
+				render_mode:       .immediate
+				glyph_cell_width:  8
+				glyph_cell_height: 16
+				max_text_bytes:    64
+			})!
+			defer {
+				v.destroy()
+			}
+			v.add_node(ui.NodeSpec{
+				id:        1
+				direction: .column
+				align:     .stretch
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fill }
+				a11y:      ui.A11yProps{ role: .window, label: 'w' }
+			})!
+			mut ws := ui.new_layout_workspace(4)!
+			defer {
+				ws.destroy()
+			}
+			frame := v.render_into(ui.Rect{ width: 64, height: 64 }, mut ws)!
+			w.present_damaged(&frame, []ui.Rect{}, false)!
+			bool_sec = !w.supports_damaged_present()
+			int_sec = i64(wd.present_calls)
+		}
+		'ui_modal_focus_trap' {
+			mut v := ui.new_view(ui.ViewConfig{
+				max_nodes:         8
+				render_mode:       .immediate
+				glyph_cell_width:  8
+				glyph_cell_height: 16
+				max_text_bytes:    64
+			})!
+			defer {
+				v.destroy()
+			}
+			v.add_node(ui.NodeSpec{
+				id:        1
+				direction: .column
+				align:     .stretch
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fill }
+				a11y:      ui.A11yProps{ role: .window, label: 'w' }
+			})!
+			v.add_node(ui.NodeSpec{
+				id:        2
+				parent_id: 1
+				direction: .row
+				align:     .start
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fixed, value: 20 }
+				a11y:      ui.A11yProps{ role: .button, label: 'outside', focusable: true, tab_index: 1 }
+			})!
+			v.add_node(ui.NodeSpec{
+				id:        3
+				parent_id: 1
+				direction: .column
+				align:     .stretch
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fill }
+				a11y:      ui.A11yProps{ role: .dialog, label: 'confirm' }
+			})!
+			v.add_node(ui.NodeSpec{
+				id:        4
+				parent_id: 3
+				direction: .row
+				align:     .start
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fixed, value: 20 }
+				a11y:      ui.A11yProps{ role: .button, label: 'yes', focusable: true, tab_index: 1 }
+			})!
+			v.add_node(ui.NodeSpec{
+				id:        5
+				parent_id: 3
+				direction: .row
+				align:     .start
+				width:     ui.SizeConstraint{ mode: .fill }
+				height:    ui.SizeConstraint{ mode: .fixed, value: 20 }
+				a11y:      ui.A11yProps{ role: .button, label: 'no', focusable: true, tab_index: 2 }
+			})!
+			mut fm := ui.new_focus_manager(&v)!
+			defer {
+				fm.destroy()
+			}
+			fm.set_focus(2)!
+			fm.push_modal_trap(3)!
+			f0 := fm.focused_id() or { u32(0) }
+			f1 := fm.focus_next() or { u32(0) }
+			f2 := fm.focus_next() or { u32(0) }
+			if _ := fm.set_focus(2) {
+				int_out = 0
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			if _ := fm.push_modal_trap(2) {
+				int_sec = 0
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			depth_before := fm.modal_trap_depth()
+			fm.pop_modal_trap()!
+			restored := fm.focused_id() or { u32(0) }
+			bool_out = depth_before == 1 && fm.modal_trap_depth() == 0
+			text_out = '${f0},${f1},${f2}|restored:${restored}'
+		}
+		'ui_ime_preedit_lifecycle' {
+			mut ime := ui.new_ime_preedit(32)!
+			defer {
+				ime.destroy()
+			}
+			ime.begin()!
+			mut c_bad_utf8 := 0
+			if _ := ime.update('éa', 1, 0, 0) {
+				c_bad_utf8 = 0
+			} else {
+				c_bad_utf8 = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			ime.update('éa', 2, 0, 2)!
+			vw := ime.view()!
+			mut small_dst := []u8{len: 2}
+			unsafe { small_dst.flags.set(.noslices) }
+			defer {
+				unsafe { small_dst.free() }
+			}
+			mut c_small := 0
+			if _ := ime.commit_into(mut small_dst) {
+				c_small = 0
+			} else {
+				c_small = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			still_composing := ime.state() == .composing
+			mut dst := []u8{len: 8}
+			unsafe { dst.flags.set(.noslices) }
+			defer {
+				unsafe { dst.free() }
+			}
+			written := ime.commit_into(mut dst)!
+			bool_out = vw.cursor == 2 && vw.bytes.len() == 3 && still_composing
+				&& dst[0] == 0xc3 && dst[1] == 0xa9 && dst[2] == `a`
+			int_out = i64(written)
+			status = if ime.state() == .inactive { 'inactive' } else { 'other' }
+			text_out = '${c_bad_utf8},${c_small}'
+		}
+		'ui_motion_math_laws' {
+			if _ := (ui.SpringParams{}).validate() {
+				int_out = 0
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			no_os := ui.preset_spring_bouncy.dynamics(false)!
+			dyn := ui.preset_spring_bouncy.dynamics(true)!
+			s_half := ui.eval_spring_closed_form(100.0, 0.0, dyn.omega0, dyn.zeta, 0.05)!
+			s_step2 := ui.eval_spring_closed_form(s_half.position, s_half.velocity, dyn.omega0,
+				dyn.zeta, 0.07)!
+			s_direct := ui.eval_spring_closed_form(100.0, 0.0, dyn.omega0, dyn.zeta, 0.12)!
+			bool_out = no_os.zeta >= 1.0 && math.abs(s_step2.position - s_direct.position) < 1e-9
+				&& math.abs(s_step2.velocity - s_direct.velocity) < 1e-9
+
+			bz_lin := ui.eval_cubic_bezier(0.5, 0.0, 0.0, 1.0, 1.0)!
+			bz_inf := ui.eval_cubic_bezier(0.5, 0.5, 0.0, 0.5, 1.0)!
+			rb_pos := ui.rubber_band_offset(200.0, 100.0, 0.55, 0.5)!
+			rb_neg := ui.rubber_band_offset(-200.0, 100.0, 0.55, 0.5)!
+			bool_sec = math.abs(bz_lin - 0.5) < 1e-9 && math.abs(bz_inf - 0.5) < 1e-6
+				&& math.abs(rb_pos + rb_neg) < 1e-12 && rb_pos <= 50.0
+			if _ := ui.eval_cubic_bezier(math.nan(), 0.0, 0.0, 1.0, 1.0) {
+				int_sec = 0
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'ui_color_oklab_wcag' {
+			mut exact_rt := 0
+			for v := 0; v < 256; v++ {
+				lin := ui.srgb_u8_to_linear(u8(v))
+				if int(ui.linear_to_srgb_u8(lin)) == v {
+					exact_rt++
+				}
+			}
+			int_out = i64(exact_rt)
+			mid := ui.lerp_rgba_premul_oklab(0x00000000, 0xff0000ff, 0.5)!
+			bool_out = mid == 0xff000080
+			ratio := ui.wcag_contrast_ratio(0x000000ff, 0xffffffff)!
+			passes_aaa := ui.meets_wcag_contrast(0x000000ff, 0xffffffff, ui.wcag_aaa_normal)!
+			bool_sec = math.abs(ratio - 21.0) < 1e-9 && passes_aaa
+			if _ := ui.wcag_contrast_ratio(0x00000080, 0xffffffff) {
+				int_sec = 0
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -477,6 +822,13 @@ fn test_app_ui_contract() ! {
 		'missing-window-adapter-fails-closed',
 		'cross-thread-window-call-fails-thread-affinity',
 		'window-reports-honest-no-builtin-backend-and-health',
+		'paint-style-negative-border-rejected-atomically',
+		'layout-workspace-render-into-emits-styled-frame-and-bounds-capacity',
+		'window-poll-event-into-preserves-out-on-empty-and-falls-back-damaged-present',
+		'modal-focus-trap-restricts-dialog-traversal-and-restores-focus',
+		'ime-preedit-validates-utf8-boundaries-and-commits-atomically',
+		'motion-math-enforces-spring-bezier-and-rubber-band-laws',
+		'color-oklab-premul-lerp-and-wcag-contrast-enforce-laws',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'app-ui'

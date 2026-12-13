@@ -1,0 +1,134 @@
+drift = "0.3"
+id = "app-raster"
+intent = "Verify Layer-2 app.raster: fail-closed Surface allocation and atomic RGBA8 copy, bit-exact 9-slice SoftwareRasterizer SDF equivalence, nested clip stack intersection and overflow/underflow bounds, disjoint multi-rect damage rendering with atomic full-redraw fallback, SoftwareWindowAdapter bridging ui.WindowAdapterRef without adding a built-in UI backend, and zero-alloc multi-backbuffer DamageTracker bit-exactness, max_split_rects anti-explosion fallback, area-permille fallback, and separated commit_presented/invalidate."
+
+[use]
+profile = "app-api@1"
+
+[scope]
+surface = "app.raster"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["raster/*.v"]
+
+[cases.zero-surface-dimensions-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "raster_zero_surface"
+then.ok = false
+then.error_code = "160701"
+then.category = "invalid_input"
+
+[cases.surface-copy-into-undersized-buffer-fails-atomically]
+at = ["unit"]
+writes = []
+when.operation = "raster_surface_undersized_copy"
+then.ok = false
+then.error_code = "160704"
+then.category = "limit_exceeded"
+then.bool_output = true
+
+[cases.sdf-nine-slice-fast-path-is-bit-exact-with-naive-sdf]
+at = ["unit"]
+writes = []
+when.operation = "raster_sdf_nine_slice_bit_exact"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 4096
+
+[cases.clip-stack-overflow-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "raster_clip_overflow"
+then.ok = false
+then.error_code = "160707"
+then.category = "limit_exceeded"
+then.int_output = 1
+
+[cases.nested-clip-intersection-masks-pixels-and-rejects-underflow]
+at = ["unit"]
+writes = []
+when.operation = "raster_clip_intersection"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "10,10,14,14"
+then.int_output = 160706
+
+[cases.damaged-render-handles-disjoint-rects-and-overlapping-fallback]
+at = ["unit"]
+writes = []
+when.operation = "raster_damaged_render_disjoint_and_fallback"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "partial:2|fallback:full"
+
+[cases.software-window-adapter-zero-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "raster_adapter_zero_config"
+then.ok = false
+then.error_code = "160701"
+then.category = "invalid_input"
+
+[cases.software-window-adapter-bridges-ui-window-without-builtin-backend]
+at = ["unit"]
+writes = []
+when.operation = "raster_software_adapter_window_bridge"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+then.int_output = 1
+then.int_secondary = 1
+then.status = "rendered"
+
+[cases.damage-config-zero-permille-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "raster_damage_invalid_config"
+then.ok = false
+then.error_code = "160701"
+then.category = "invalid_input"
+
+[cases.damage-tracker-multi-backbuffer-is-disjoint-and-bit-exact]
+at = ["unit"]
+writes = []
+when.operation = "raster_damage_multi_backbuffer_bit_exact"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 4
+
+[cases.damage-tracker-split-ceiling-and-area-permille-fallback-atomically]
+at = ["unit"]
+writes = []
+when.operation = "raster_damage_split_and_area_fallback"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.status = "split_and_area_fallback"
+
+[cases.damage-tracker-invalidate-resets-and-unplanned-commit-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "raster_damage_invalidate_and_unplanned_commit"
+then.ok = false
+then.error_code = "160708"
+then.category = "invalid_input"
+then.int_output = 0
+
+[approval]
+behavior_ref = "dr2b:a34143575818"
+assurance_ref = "dr2a:0eabcaee8e64"
+by = "Lukasz Radkiewicz"
+at = 2026-12-13T20:01:24Z

@@ -2,6 +2,7 @@
 
 - **Layer:** 2 (`app.raster -> app.ui`)
 - **Error Code Range:** `160700..160799`
+- **DRIFT Contract:** [`.drift/contracts/app-raster.toml`](../../.drift/contracts/app-raster.toml)
 - **Runtime Imports:** `app.ui`, `base.context as bctx`, `base.errors`, `math`, `memory`
 
 ## Purpose

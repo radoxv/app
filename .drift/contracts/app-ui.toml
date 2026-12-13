@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "app-ui"
-intent = "Verify app.ui: fail-closed ViewConfig and A11yProps WCAG validation, pure state-backed model reducer effect separation, deterministic row/column layout containment, retained render cache reuse, keyboard FocusManager traversal skipping disabled controls, and strict Window UI thread affinity."
+intent = "Verify app.ui: fail-closed ViewConfig, PaintStyle, and A11yProps WCAG validation, pure state-backed model reducer effect separation, deterministic row/column layout containment, O(N) LayoutWorkspace/RenderFrameView render_into, retained render cache reuse, keyboard FocusManager traversal and nested ModalFocusTrap, UTF-8 ImePreedit lifecycle, closed-form motion_math and OKLab/WCAG color laws, zero-alloc Window.poll_event_into/present_damaged fallback, and strict Window UI thread affinity."
 
 [use]
 profile = "app-api@1"
@@ -110,8 +110,83 @@ then.error_code = ""
 then.bool_output = false
 then.status = "healthy->unhealthy"
 
+[cases.paint-style-negative-border-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "ui_paint_style_invalid"
+then.ok = false
+then.error_code = "160103"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.layout-workspace-render-into-emits-styled-frame-and-bounds-capacity]
+at = ["unit"]
+writes = []
+when.operation = "ui_layout_workspace_render_into"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 4
+then.int_secondary = 160107
+
+[cases.window-poll-event-into-preserves-out-on-empty-and-falls-back-damaged-present]
+at = ["unit"]
+writes = []
+when.operation = "ui_window_poll_event_into"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = -12
+then.int_secondary = 1
+
+[cases.modal-focus-trap-restricts-dialog-traversal-and-restores-focus]
+at = ["unit"]
+writes = []
+when.operation = "ui_modal_focus_trap"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "4,5,4|restored:2"
+then.int_output = 160105
+then.int_secondary = 160110
+
+[cases.ime-preedit-validates-utf8-boundaries-and-commits-atomically]
+at = ["unit"]
+writes = []
+when.operation = "ui_ime_preedit_lifecycle"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 3
+then.status = "inactive"
+then.text_output = "160103,160107"
+
+[cases.motion-math-enforces-spring-bezier-and-rubber-band-laws]
+at = ["unit"]
+writes = []
+when.operation = "ui_motion_math_laws"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 160101
+then.int_secondary = 160103
+
+[cases.color-oklab-premul-lerp-and-wcag-contrast-enforce-laws]
+at = ["unit"]
+writes = []
+when.operation = "ui_color_oklab_wcag"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 256
+then.int_secondary = 160110
+
 [approval]
-behavior_ref = "dr2b:7e10707a7d82"
+behavior_ref = "dr2b:ded8b7082721"
 assurance_ref = "dr2a:2c16077d50b7"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T16:31:46Z
+at = 2026-12-13T20:01:24Z
