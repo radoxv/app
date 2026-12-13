@@ -31,15 +31,17 @@ window adapter dispatch.
 
 ## Public API Summary
 
-- Enums (`.unset` first): `EventKind`, `LayoutDirection`, `SizeMode`, `AlignMode`, `RenderMode`, `A11yRole`, `DrawCmdKind`
-- Geometry & accessibility: `Rect` (`validate() !`, `contains_rect(Rect) bool`), `SizeConstraint` (`validate() !`), `A11yProps` (`validate() !`), `NodeSpec` (`validate() !`)
+- Enums (`.unset` first): `EventKind` (including `.scroll_wheel`, `.ime_preedit`, `.ime_commit`), `LayoutDirection`, `SizeMode`, `AlignMode`, `RenderMode`, `A11yRole` (including `.dialog`), `DrawCmdKind`, `ImeState`
+- Geometry, style & accessibility: `Rect` (`validate() !`, `contains_rect(Rect) bool`), `SizeConstraint` (`validate() !`), `PaintStyle` (`validate() !`, zero-heap RGBA8 style with `has_style: false` default), `A11yProps` (`validate() !`), `NodeSpec` (`validate() !`)
 - **Pure model reducer:** `ModelUpdateFn[S]` taking `mut effects state.EffectCollector`, `apply_model_update[S](current S, rev state.Revision, event state.Event[UiEvent], cfg state.TransitionConfig, update_fn ModelUpdateFn[S], invariant state.InvariantFn[S], user_data voidptr) !state.Transition[S]`
 - Layout & rendering:
-  - `ViewConfig` (`validate() !`), `View` (`new_view`, `add_node`, `node_count`, `revision`, `compute_layout`, `render`, `retained_hits`, `destroy`)
+  - `ViewConfig` (`validate() !`), `View` (`new_view`, `add_node`, `node_count`, `revision`, `compute_layout`, `compute_layout_into`, `render`, `render_into`, `retained_hits`, `destroy`)
   - `LayoutResult` (`len`, `rect_of`, `destroy`)
-  - `DrawCmdView` (borrowed view valid until `RenderList.destroy()`), `RenderList` (`len`, `at(index) !DrawCmdView`, `revision`, `destroy`)
-- Focus traversal: `FocusManager` (`new_focus_manager(v &View) !FocusManager`, `focused_id() ?u32`, `focus_next() ?u32`, `focus_prev() ?u32`, `set_focus(id u32) !`, `destroy`)
-- Window adapter boundary: `WindowAdapterRef` (`validate() !`), `WindowConfig` (`validate() !`), `Window` (`open_window`, `has_builtin_native_backend() bool` always `false`, `ui_thread_id() u64`, `health_status() app.HealthStatus`, `poll_event`, `present`, `close`, `destroy`)
+  - `LayoutWorkspace` (`new_layout_workspace`, `max_nodes`, `node_count`, `rect_at`, `destroy`) for $O(N)$ zero-alloc steady-state layout and borrowed `RenderFrameView` (`len`, `at`, `commands_view`)
+  - `DrawCmdView` (borrowed view with `PaintStyle`), `RenderList` (`len`, `at(index) !DrawCmdView`, `revision`, `destroy`)
+- Focus traversal & modal traps: `FocusManager` (`new_focus_manager(v &View) !FocusManager`, `focused_id() ?u32`, `focus_next() ?u32`, `focus_prev() ?u32`, `set_focus(id u32) !`, `push_modal_trap(dialog_node_id u32) !`, `pop_modal_trap() !`, `modal_trap_depth() int`, `active_modal_trap() ?ModalFocusTrap`, `destroy`)
+- Dedicated IME composition buffer: `ImePreedit` (`new_ime_preedit`, `begin`, `update`, `commit_into`, `cancel`, `view`, `state`, `destroy`) and `ImePreeditView`
+- Window adapter boundary: `WindowAdapterRef` (`validate() !`, optional `present_damaged_fn`), `WindowConfig` (`validate() !`), `Window` (`open_window`, `has_builtin_native_backend() bool` always `false`, `supports_damaged_present() bool`, `ui_thread_id() u64`, `health_status() app.HealthStatus`, `poll_event`, `poll_event_into`, `present`, `present_damaged`, `close`, `destroy`)
 
 ## Ownership, Concurrency & Honest Boundaries
 
