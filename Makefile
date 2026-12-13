@@ -12,7 +12,7 @@ VERSION := $(shell sed -n "s/^[[:space:]]*version: '\(.*\)'[[:space:]]*$$/\1/p" 
 EPOCH := $(shell git log -1 --format=%ct 2>/dev/null || date +%s)
 OUT ?= .build/dist
 BIN ?=
-MODULE_DIRS := ui terminal media ecs documents plugins
+MODULE_DIRS := ui terminal media ecs documents plugins raster
 FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
@@ -80,7 +80,7 @@ tsan: vmod-shim
 ext-probe: vmod-shim
 	@tmp='$(CURDIR)/.build/ext-probe.'$$$$; mkdir -p "$$tmp"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	printf 'module main\nimport term\nimport app\nimport app.ui\nimport app.terminal\nimport app.media\nimport app.ecs\nimport app.documents\nimport app.plugins\nfn main() {\n\t_ = term.strip_ansi\n\t_ = app.version\n\t_ = ui.RenderMode.retained\n\t_ = terminal.exit_ok\n\t_ = media.PixelFormat.rgba32\n\t_ = ecs.ConflictPolicy.serialize_deterministic\n\t_ = documents.ChunkMode.grapheme_window\n\t_ = plugins.TrustClass.untrusted_sandboxed\n}\n' > "$$tmp/shadow_probe.v"; \
+	printf 'module main\nimport term\nimport app\nimport app.ui\nimport app.terminal\nimport app.media\nimport app.ecs\nimport app.documents\nimport app.plugins\nimport app.raster\nfn main() {\n\t_ = term.strip_ansi\n\t_ = app.version\n\t_ = ui.RenderMode.retained\n\t_ = terminal.exit_ok\n\t_ = media.PixelFormat.rgba32\n\t_ = ecs.ConflictPolicy.serialize_deterministic\n\t_ = documents.ChunkMode.grapheme_window\n\t_ = plugins.TrustClass.untrusted_sandboxed\n\t_ = raster.DisjointRectStatus.valid_disjoint\n}\n' > "$$tmp/shadow_probe.v"; \
 	VMODULES='$(VMODULES_PATH)' '$(V)' -W -check "$$tmp/shadow_probe.v"; \
 	printf 'module main\nimport app.ui\nfn main() {\n\tmut v := ui.new_view(ui.ViewConfig{ max_nodes: 4, render_mode: .immediate, glyph_cell_width: 8, glyph_cell_height: 16, max_text_bytes: 64 }) or { panic(err) }\n\tdefer { v.destroy() }\n\tv.add_node(ui.NodeSpec{ id: 1, parent_id: 0, direction: .column, align: .stretch, width: ui.SizeConstraint{ mode: .fixed, value: 100 }, height: ui.SizeConstraint{ mode: .fixed, value: 40 }, a11y: ui.A11yProps{ role: .window, label: '\''w'\'' } }) or { panic(err) }\n\tmut lr := v.compute_layout(ui.Rect{ x: 0, y: 0, width: 100, height: 40 }) or { panic(err) }\n\tdefer { lr.destroy() }\n\t_ = lr.rect_of(1) or { panic('\''missing'\'') }\n}\n' > "$$tmp/ui_layout_only.v"; \
 	VMODULES='$(VMODULES_PATH)' '$(V)' -W -nocache -gc none -cc gcc -cflags '-O0 -fsanitize=address,leak,undefined' -o "$$tmp/ui_only_lsan" "$$tmp/ui_layout_only.v"; \

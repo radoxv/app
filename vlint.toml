@@ -16,6 +16,7 @@ include = [
 	"ecs/**/*.v",
 	"documents/**/*.v",
 	"plugins/**/*.v",
+	"raster/**/*.v",
 	"examples/**/*.v",
 ]
 exclude = [".build/**", ".drift/**", ".drift-work/**", ".vendor/**", "tools/**", ".toolchain/**"]
