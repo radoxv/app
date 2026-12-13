@@ -5,7 +5,36 @@ All notable changes to `radoxv/app` are documented in this file.
 ## [Unreleased]
 
 - Enable CI ThreadSanitizer (`run_tsan: true`) and make `make tsan` fail closed
-  if any required concurrent test file is missing.
+  if any required concurrent test file is missing (including `ui/ui_test.v`).
+- Submodule `app.ui` (`160100..160199`):
+  - Add zero-heap `PaintStyle` (4 independent corner radii, border, drop shadow,
+    opacity, opt-in `has_style: false` default for zero drift), $O(N)$
+    `LayoutWorkspace` + borrowed `RenderFrameView` (`View.compute_layout_into`,
+    `View.render_into`) with zero steady-state allocations, zero-alloc
+    `Window.poll_event_into`, optional `WindowAdapterRef.present_damaged_fn`
+    with transparent fallback, hierarchical `FocusManager` with nested
+    `ModalFocusTrap` on `A11yRole.dialog`, and dedicated `ImePreedit` UTF-8
+    composition buffer (`ui/ime.v`).
+  - Add pure closed-form damped spring math (`SpringParams`, presets,
+    `eval_spring_closed_form`), safeguarded Newton+bisection `eval_cubic_bezier`,
+    explicit `rubber_band_offset` (`ui/motion_math.v`), separate 256-entry
+    `srgb_u8_to_linear` decode LUT + piecewise `linear_to_srgb_u8`, OKLab/OKLCH
+    conversions, `lerp_rgba_premul_oklab` (CSS Color 4 zero dark fringe),
+    `premul_over_rgba8`, and opaque-gated WCAG 2.1 contrast helpers (`ui/color.v`,
+    explicit `+math` allowlist delta).
+- New Layer-2 submodule `app.raster` (`160700..160799`, `app.raster -> app.ui`):
+  - Add 100% Pure-V RGBA8 software SDF rasterizer (`Surface`,
+    `SoftwareRasterizer` with 4-corner rounded box SDF, anti-aliased borders,
+    drop shadows, rectangular clip stack, pixel-exact 9-slice interior fast
+    path, and pairwise-disjoint multi-rect damage rendering) and headless
+    `SoftwareWindowAdapter` implementing `ui.WindowAdapterRef` while keeping
+    `app.ui` free of built-in backends (`has_builtin_native_backend() == false`).
+  - Add zero-alloc multi-backbuffer `DamageTracker` (`raster/damage.v`) with
+    configurable `full_redraw_area_permille` (1..1000), explicit
+    `max_split_rects` ceiling against $\Theta(n^2)$ split explosion, separated
+    `commit_presented()` / `invalidate()`, randomized multi-backbuffer
+    bit-exact pixel oracle tests, and reproducible 1080p A/B benchmark in
+    `tools/bench/raster_damage_bench.v`.
 
 ## 0.1.0
 
