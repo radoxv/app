@@ -65,7 +65,7 @@ lsan: vmod-shim
 tsan: vmod-shim
 	@mkdir -p .build/tsan
 	@for f in app_test.v media/media_test.v plugins/plugins_test.v; do \
-		test -f "$$f" || continue; \
+		test -f "$$f" || { echo "missing required TSan test file: $$f" >&2; exit 1; }; \
 		slug="$${f%.v}"; \
 		slug="$${slug//\//_}"; \
 		out=".build/tsan/$$slug"; \
