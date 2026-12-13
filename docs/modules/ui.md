@@ -3,7 +3,7 @@
 - **V6 Surface:** `ui` (P2)
 - **Error Code Range:** `160100..160199`
 - **DRIFT Contract:** [`.drift/contracts/app-ui.toml`](../../.drift/contracts/app-ui.toml)
-- **Runtime Imports:** `app`, `base.context as bctx`, `base.errors`, `codec.text`, `memory`, `state`, `sync`
+- **Runtime Imports:** `app`, `base.context as bctx`, `base.errors`, `codec.text`, `math`, `memory`, `state`, `sync`
 
 ## Purpose
 
@@ -41,6 +41,8 @@ window adapter dispatch.
   - `DrawCmdView` (borrowed view with `PaintStyle`), `RenderList` (`len`, `at(index) !DrawCmdView`, `revision`, `destroy`)
 - Focus traversal & modal traps: `FocusManager` (`new_focus_manager(v &View) !FocusManager`, `focused_id() ?u32`, `focus_next() ?u32`, `focus_prev() ?u32`, `set_focus(id u32) !`, `push_modal_trap(dialog_node_id u32) !`, `pop_modal_trap() !`, `modal_trap_depth() int`, `active_modal_trap() ?ModalFocusTrap`, `destroy`)
 - Dedicated IME composition buffer: `ImePreedit` (`new_ime_preedit`, `begin`, `update`, `commit_into`, `cancel`, `view`, `state`, `destroy`) and `ImePreeditView`
+- Pure motion math (`ui/motion_math.v`): `SpringParams` (presets `preset_spring_snappy`, `preset_spring_bouncy`, `preset_spring_smooth`, `preset_spring_gentle`, `validate`, `dynamics`), `SpringSample`, `eval_spring_closed_form`, `eval_cubic_bezier`, `rubber_band_offset`
+- Pure color & WCAG contrast math (`ui/color.v`): `srgb_u8_to_linear` (256-entry exact decode LUT), `linear_to_srgb_u8` (piecewise IEC 61966-2-1 encoding), `LinearRgb`, `Oklab`, `Oklch`, `linear_srgb_to_oklab`, `oklab_to_linear_srgb`, `oklab_to_oklch`, `oklch_to_oklab`, `lerp_rgba_premul_oklab`, `premul_over_rgba8`, `wcag_contrast_ratio`, `meets_wcag_contrast`, constants `wcag_aa_normal` (`4.5`), `wcag_aaa_normal` (`7.0`), `wcag_aa_large` (`3.0`)
 - Window adapter boundary: `WindowAdapterRef` (`validate() !`, optional `present_damaged_fn`), `WindowConfig` (`validate() !`), `Window` (`open_window`, `has_builtin_native_backend() bool` always `false`, `supports_damaged_present() bool`, `ui_thread_id() u64`, `health_status() app.HealthStatus`, `poll_event`, `poll_event_into`, `present`, `present_damaged`, `close`, `destroy`)
 
 ## Ownership, Concurrency & Honest Boundaries
