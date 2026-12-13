@@ -1,75 +1,26 @@
 # app
 
-[![CI](https://github.com/radoxv/app/actions/workflows/ci.yml/badge.svg)](https://github.com/radoxv/app/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![7 modules](https://img.shields.io/badge/modules-7-2ea44f.svg)](#modules)
-[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
+[![CI](https://img.shields.io/github/actions/workflow/status/radoxv/app/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/radoxv/app/actions/workflows/ci.yml)
+![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5D87BF?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-455A64?style=flat-square)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/sponsor-rad--ox-EA4AAA?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
-Explicit-policy application layer for **V**: deterministic composition root and
-graceful service lifecycle with distinct liveness/readiness health probes,
-pure-reducer UI model with deterministic layout and WCAG accessibility checks,
-CLI/TUI argument parsing with stdout/stderr separation and Unicode-width tables,
-bounded media frames with windowed-sinc polyphase audio resampling and
-license-gated codec adapters, generational SoA archetype ECS with mutation-safe
-queries and dependency scheduling, bounded layout-aware document parsing and
-token/grapheme chunking, and a fail-closed versioned sandboxed plugin host.
+Application runtime modules for V: constructor-injected service lifecycles and
+health probes, pure-reducer UI models, CLI/TUI terminals, bounded media frames,
+generational SoA ECS, document chunking, and capability-gated plugin hosts.
 
-- **Mechanism strictly separated from policy:** zero values and `.unset` enum
-  discriminants fail closed across every configuration, limit, policy, manifest,
-  and coordinate space. Rejected calls never partially mutate state.
-- **Progressive dogfooding, zero duplication:** directly reuses
-  `base.context`, `base.errors`, `base.types`, `memory`, `memory.layout`,
-  `kernels`, `codec.text`, `codec.json`, `codec.interop`, `collections.slots`,
-  `collections.bitset`, `flow`, `observe`, `search.analyzer`, `state`,
-  `inspect`, `security.capabilities`, `security.sandbox`, and
-  `security.updates`.
-- **Honest guarantee boundaries:**
-  - `app` manages explicit constructor-injected `ServiceRef` composition with
-    reverse-order init rollback and deadline-clamped shutdown;
-    `uses_global_registry() == false`.
-  - `app.ui` separates pure `state`-backed reducers from rendering, enforces
-    UI thread affinity fail-closed, and validates WCAG labels on interactive
-    roles; native OS windowing crosses `WindowAdapterRef`
-    (`has_builtin_native_backend() == false`).
-  - `app.terminal` separates stdout data from stderr diagnostics, honors
-    `NO_COLOR` and non-TTY policies, computes East Asian / grapheme display
-    width, diff-renders double-buffered screens, and suppresses progress output
-    in machine-readable JSON mode.
-  - `app.media` validates pixel strides and monotonic PTS, provides pure-V
-    windowed-sinc polyphase resampling and a deterministic `RawFrameCodec`, and
-    gates external FFmpeg/hardware codecs behind `DecoderAdapterRef` /
-    `EncoderAdapterRef` with explicit `CodecLicenseClass` allowlists
-    (`has_builtin_ffmpeg() == false`).
-  - `app.ecs` backs entities with generational `collections.slots.Handle`s,
-    stores components in SoA archetype tables, invalidates open `QueryCursor`s
-    on any structural mutation, and compiles cycle-checked deterministic system
-    stages.
-  - `app.documents` bounds file ingestion without `os.stat`, extracts explicit
-    page coordinate spaces and `TextSpanView`s for plain text, structured
-    Markdown, and JSON pages (with `FormatAdapterRef` for external PDF/DOCX
-    parsers; `has_builtin_pdf_parser() == false`), and produces
-    UTF-8-boundary-preserving overlapping grapheme or `search.analyzer` token
-    chunks.
-  - `app.plugins` enforces SemVer, `codec.interop.AbiVersion`, SHA-256 artifact
-    digests, per-call `security.capabilities.CapabilityRegistry` checks,
-    mandatory `security.sandbox.Sandbox` isolation for untrusted code, explicit
-    opt-in acknowledgment for trusted native plugins, and cascading capability
-    revocation on unload (`uses_dlopen_as_sandbox() == false`).
-- **Dual memory mode (GC default & `-gc none`):** designed and gated for **0
-  leaks** under Linux GCC ASan/LSan/UBSan (`make lsan` and `make ext-probe`)
-  and **0 diagnostics** under `vlint` (`make lint`).
-- **Strictly acyclic Phase-07 DAG:** runtime dependencies are restricted
-  exclusively to permitted Phase-07 lower-layer repositories pinned in
-  [`.github/workflows/ci.yml`](.github/workflows/ci.yml) `v_deps`, audited by
-  `python3 tools/check_imports.py`. Zero `vlib` name collisions (`terminal`
-  coexists cleanly with `vlib/term`).
+- **No global service registry:** `app.App` wires services explicitly with reverse-order rollback on startup failure and deadline-clamped shutdown.
+- **Bounded & capability-gated:** media codecs check license allowlists, `app.ecs` invalidates open cursors on structural changes, and untrusted plugins require `security.sandbox.Sandbox`.
+- **GC and `-gc none`:** owning worlds, chunkers, screens, and hosts clean up via `destroy()`; Linux CI checks 0 leaks under ASan/LSan/UBSan.
 
 ## Installation
 
-Toolchain baselines are pinned in [`.v-version`](.v-version),
-[`tools/v-commit`](tools/v-commit), [`vlint.toml`](vlint.toml), and
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml). Add `radoxv/app` and
-its direct dependencies to your `v.mod`:
+Install into `VMODULES` (`v install https://github.com/radoxv/app`), or declare
+direct dependencies in `v.mod` (exact tested refs including transitive deps
+live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+
+<details>
+<summary><code>v.mod</code> dependencies (12 entries)</summary>
 
 ```v
 Module {
@@ -92,83 +43,21 @@ Module {
 }
 ```
 
+</details>
+
 ## Quick Start
 
-Compose a service in an explicit `app.App` composition root, spawn and query an
-entity in `app.ecs`, and chunk a bounded document in `app.documents` under
-`-gc none`:
+Spawn an entity with a component in `app.ecs` and split UTF-8 text into
+overlapping grapheme windows with `app.documents`:
 
 ```v
 module main
 
-import app
 import app.documents
 import app.ecs
-import base.clock
-import base.context as bctx
-import observe
-
-struct DemoService {
-mut:
-	running bool
-}
-
-fn demo_start(self voidptr, mut ctx bctx.Context) ! {
-	_ = ctx
-	mut s := unsafe { &DemoService(self) }
-	s.running = true
-}
-
-fn demo_stop(self voidptr, mut ctx bctx.Context) ! {
-	_ = ctx
-	mut s := unsafe { &DemoService(self) }
-	s.running = false
-}
-
-fn demo_health(self voidptr, mut ctx bctx.Context, kind app.ProbeKind) !app.HealthStatus {
-	_ = ctx
-	_ = kind
-	s := unsafe { &DemoService(self) }
-	return if s.running { app.HealthStatus.healthy } else { app.HealthStatus.unhealthy }
-}
+import base.errors
 
 fn run() ! {
-	wall := clock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual)!
-	mut mc := clock.new_manual_clock(wall, 1_000)!
-	defer {
-		mc.destroy()
-	}
-	clk := observe.manual_clock_ref(mc)!
-
-	mut svc := DemoService{}
-	mut root := app.new_app(app.AppConfig{
-		max_services:        4
-		shutdown_timeout_ms: 1_000
-		shutdown_policy:     .best_effort_all
-		clock:               clk
-	})!
-	defer {
-		root.destroy()
-	}
-	root.register(app.ServiceRef{
-		self:      &svc
-		name:      'worker'
-		start_fn:  demo_start
-		stop_fn:   demo_stop
-		health_fn: demo_health
-	})!
-
-	mut ctx := bctx.background()
-	defer {
-		ctx.destroy()
-	}
-	root.start(mut ctx)!
-	mut health := root.check_health(mut ctx, .readiness)!
-	defer {
-		health.destroy()
-	}
-	_ = root.stop(mut ctx)!
-
 	mut world := ecs.new_world(ecs.WorldConfig{
 		max_entities:   16
 		max_components: 8
@@ -178,17 +67,15 @@ fn run() ! {
 	defer {
 		world.destroy()
 	}
+
 	pos_id := world.register_component(ecs.ComponentDesc{
 		name:        'position'
 		size_bytes:  8
 		align_bytes: 4
 	})!
 	ent := world.spawn()!
-	payload := [u8(1), 0, 0, 0, 2, 0, 0, 0]
-	defer {
-		unsafe { payload.free() }
-	}
-	world.set_component(ent, pos_id, payload)!
+	world.set_component(ent, pos_id, [u8(1), 0, 0, 0, 2, 0, 0, 0])!
+	assert world.entity_count() == 1
 
 	mut chunker := documents.new_chunker(documents.ChunkerConfig{
 		mode:            .grapheme_window
@@ -204,68 +91,70 @@ fn run() ! {
 	defer {
 		chunks.destroy()
 	}
-	println('ready=${health.overall} entities=${world.entity_count()} chunks=${chunks.len()}')
+	assert chunks.len() > 1
 }
 
 fn main() {
-	run() or { panic(err) }
+	run() or {
+		errors.destroy_error(err)
+		eprintln('app quick start failed')
+		exit(1)
+	}
 }
 ```
 
-From the library checkout, run the bundled example with
-`V_C_ERROR_BUG_REPORT_DISABLED=1 make test`.
+See [`examples/basic/main.v`](examples/basic/main.v) for `app.App` service
+composition, health probes, terminal rendering, and media/plugin flows
+(verified leak-free under `-gc none` with `make lsan`).
 
 ## Modules
 
-All 7 V6 application-layer surfaces are organized into 7 one-level modules with
-disjoint error code sub-blocks inside `160000..164999`:
+`app.terminal` avoids colliding with `vlib/term`.
 
-| Module | V6 Surface | Error Range | Specification |
-| --- | --- | --- | --- |
-| `app` | `app` | `160000..160099` | [`docs/modules/app.md`](docs/modules/app.md) |
-| `app.ui` | `ui` | `160100..160199` | [`docs/modules/ui.md`](docs/modules/ui.md) |
-| `app.terminal` | `terminal` | `160200..160299` | [`docs/modules/terminal.md`](docs/modules/terminal.md) |
-| `app.media` | `media` | `160300..160399` | [`docs/modules/media.md`](docs/modules/media.md) |
-| `app.ecs` | `ecs` | `160400..160499` | [`docs/modules/ecs.md`](docs/modules/ecs.md) |
-| `app.documents` | `documents` | `160500..160599` | [`docs/modules/documents.md`](docs/modules/documents.md) |
-| `app.plugins` | `plugins` | `160600..160699` | [`docs/modules/plugins.md`](docs/modules/plugins.md) |
+| Module | Import | Summary |
+| :--- | :--- | :--- |
+| [App](docs/modules/app.md) | `import app` | Composition root `App`, `ServiceRef` lifecycle, liveness/readiness probes |
+| [UI](docs/modules/ui.md) | `import app.ui` | Pure-reducer UI tree, deterministic layout, WCAG label checks, `WindowAdapterRef` |
+| [Terminal](docs/modules/terminal.md) | `import app.terminal` | CLI parsing, stdout/stderr split, `NO_COLOR`, Unicode-width tables, diff-rendered screen |
+| [Media](docs/modules/media.md) | `import app.media` | Stride/PTS-checked frames, windowed-sinc audio resampler, license-gated codec adapters |
+| [ECS](docs/modules/ecs.md) | `import app.ecs` | Generational SoA archetype `World`, mutation-invalidated `QueryCursor`, stage scheduler |
+| [Documents](docs/modules/documents.md) | `import app.documents` | Bounded text/Markdown/JSON page ingestion, grapheme and token chunking |
+| [Plugins](docs/modules/plugins.md) | `import app.plugins` | SemVer/ABI/SHA-256 plugin host with capability checks and mandatory sandbox isolation |
+
+## Scope & Limits
+
+- **No bundled OS windowing, FFmpeg, or PDF parser:** native GUI backends, external media codecs, and PDF/DOCX parsers plug in via `*AdapterRef` boundaries.
+- **No `dlopen` sandboxing:** untrusted plugins require a real `security.sandbox.Sandbox` provider; native in-process plugins require explicit trusted opt-in.
 
 ## Documentation
 
-- [Architecture & Import DAG](docs/architecture.md)
-- [API Design Standard](docs/api-design.md)
-- [Ownership, Lifetime (`-gc none`) & Error Atomicity](docs/ownership-lifetime.md)
-- [Mathematical Laws & Independent Oracles](docs/laws.md)
-- [DRIFT Behaviour Contracts](docs/contract.md) (7 contracts / 77 cases)
-- [Testing Strategy](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md) · [Release Checklist](docs/release.md)
-- [Changelog](CHANGELOG.md)
+- [Architecture & Import DAG](docs/architecture.md) · [API Design](docs/api-design.md) · [Ownership & Lifetime (`-gc none`)](docs/ownership-lifetime.md)
+- [Mathematical Laws](docs/laws.md) · [Behaviour Contracts (DRIFT)](docs/contract.md) · [Testing](docs/testing.md)
+- [Governance](docs/governance.md) · [Evidence](docs/evidence.md) · [Release Checklist](docs/release.md) · [Changelog](CHANGELOG.md)
 
 ## Verification & Development
 
-Native CI calls the shared `radoxv/.github` workflow pinned in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml). Run the full local gate
-with the pinned V compiler, `vlint`, DRIFT CLI, and Python 3.11+:
+Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
+[`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (7 contracts / 77
+cases, all owner-approved).
 
 ```sh
-V_C_ERROR_BUG_REPORT_DISABLED=1 make check
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate
+make package                                  # reproducible source archive and SHA256SUMS in .build/dist
 ```
 
-Individual targets: `make check-imports`, `make check-docs`, `make ext-probe`,
-`make fmt`, `make vet`, `make test`, `make lsan`, `make lint`,
-`make drift-check`, `make drift-gate`, `make bridge-provenance`, and
-`make package`.
+<details>
+<summary>Individual verification targets</summary>
 
-### DRIFT Assurance
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
 
-Authoritative behaviour contracts live in `.drift/contracts/app-*.toml`
-(7 contracts / 77 cases, profile `app-api@1`). Contracts require explicit owner
-review and approval via `drift approve` before release qualification. Native CI
-is not a substitute for the protected DRIFT release gate; see
-[evidence](docs/evidence.md) and [governance](docs/governance.md).
+</details>
 
-Repositories under `radoxv` inherit community and
-[funding defaults](https://github.com/radoxv/.github/blob/main/FUNDING.yml).
-Security reporting stays local for offline source packages.
+Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
+checks, native Linux/Windows tests, Linux ASan/LSan/UBSan checks, `vlint`, and
+DRIFT schema validation. The mutation-backed DRIFT gate runs locally and on
+protected releases.
 
 ## Community & Support
 
@@ -275,4 +164,4 @@ Security reporting stays local for offline source packages.
 
 ## License
 
-MIT License ([`LICENSE`](LICENSE)).
+MIT — see [`LICENSE`](LICENSE).
