@@ -4,7 +4,8 @@ All notable changes to `radoxv/app` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+- Enable CI ThreadSanitizer (`run_tsan: true`) and make `make tsan` fail closed
+  if any required concurrent test file is missing.
 
 ## 0.1.0
 
