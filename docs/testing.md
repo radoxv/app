@@ -10,7 +10,7 @@ Every module carries three complementary verification layers using native V
    seeds against independent reference oracles covering all laws listed in
    [`docs/laws.md`](laws.md).
 3. **DRIFT bridge & contract-mutant suites (`tools/drift/tests/*_drift_test.v`):**
-   bind all 77 cases across `.drift/contracts/app-*.toml` through the vendored
+   bind all 96 cases across `.drift/contracts/app-*.toml` through the vendored
    `drift_v` bridge (`PROVENANCE.sha256` verified) under `-W -gc none`.
 
 ## Gate Stages

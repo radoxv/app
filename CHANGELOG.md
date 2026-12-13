@@ -35,6 +35,16 @@ All notable changes to `radoxv/app` are documented in this file.
     `commit_presented()` / `invalidate()`, randomized multi-backbuffer
     bit-exact pixel oracle tests, and reproducible 1080p A/B benchmark in
     `tools/bench/raster_damage_bench.v`.
+- DRIFT contracts & proof tests (8 contracts / 96 cases):
+  - Add `.drift/contracts/app-raster.toml` (12 cases) and
+    `tools/drift/tests/app_raster_drift_test.v` covering `Surface`,
+    `SoftwareRasterizer` SDF/9-slice/clip/damage, `SoftwareWindowAdapter`, and
+    `DamageTracker`.
+  - Extend `.drift/contracts/app-ui.toml` (+7 additive cases, preserving all 11
+    existing approved cases) and `tools/drift/tests/app_ui_drift_test.v` for
+    `PaintStyle`, `LayoutWorkspace`/`RenderFrameView`/`render_into`,
+    `Window.poll_event_into`, `ModalFocusTrap`, `ImePreedit`, `motion_math`,
+    and `color`/OKLab/WCAG.
 
 ## 0.1.0
 
