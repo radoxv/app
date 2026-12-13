@@ -599,3 +599,747 @@ fn test_window_poll_event_canceled_context_fails_closed() ! {
 	}
 	assert win.health_status() == app.HealthStatus.healthy
 }
+
+fn test_paint_style_and_render_into_zero_alloc_workspace() ! {
+	bad_style := PaintStyle{
+		border_width_px: -1
+		has_style:       true
+	}
+	if _ := bad_style.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	// When has_style is false, default zero value passes validation (0 drift).
+	PaintStyle{}.validate()!
+
+	if _ := new_layout_workspace(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	mut v := new_view(ViewConfig{
+		max_nodes:         128
+		render_mode:       .retained
+		glyph_cell_width:  8
+		glyph_cell_height: 16
+		max_text_bytes:    128
+	})!
+	defer {
+		v.destroy()
+	}
+
+	mut ws := new_layout_workspace(128)!
+	defer {
+		ws.destroy()
+	}
+
+	// Empty view renders a valid empty RenderFrameView.
+	empty_frame := v.render_into(Rect{ x: 0, y: 0, width: 100, height: 100 }, mut ws)!
+	assert empty_frame.is_valid()
+	assert empty_frame.len() == 0
+
+	card_style := PaintStyle{
+		fill_rgba:       0x112233ff
+		border_rgba:     0x445566ff
+		border_width_px: 2
+		radius_tl:       4
+		radius_tr:       6
+		radius_br:       8
+		radius_bl:       10
+		shadow_rgba:     0x00000080
+		shadow_blur_px:  6
+		shadow_off_x_px: 1
+		shadow_off_y_px: 3
+		opacity_u8:      240
+		has_style:       true
+	}
+	v.add_node(NodeSpec{
+		id:        1
+		direction: .column
+		align:     .stretch
+		padding:   4
+		gap:       2
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fill }
+		a11y:      A11yProps{ role: .window, label: 'root' }
+	})!
+	for i := 0; i < 64; i++ {
+		v.add_node(NodeSpec{
+			id:        u32(i + 2)
+			parent_id: 1
+			direction: .row
+			align:     .start
+			width:     SizeConstraint{ mode: .fill }
+			height:    SizeConstraint{ mode: .fixed, value: 10 }
+			text:      'item'
+			a11y:      A11yProps{ role: .text }
+			style:     if i == 0 { card_style } else { PaintStyle{} }
+		})!
+	}
+
+	vp := Rect{ x: 0, y: 0, width: 400, height: 900 }
+	mut owning := v.compute_layout(vp)!
+	defer {
+		owning.destroy()
+	}
+
+	// Reuse workspace across multiple frames (0 steady-state allocs).
+	for pass := 0; pass < 4; pass++ {
+		frame := v.render_into(vp, mut ws)!
+		assert frame.is_valid()
+		assert ws.node_count() == 65
+		assert frame.len() == 2 + 64 * 3
+		// Verify O(N) workspace layout matches compute_layout rect-for-rect.
+		for idx := 0; idx < 65; idx++ {
+			ws_r := ws.rect_at(idx)!
+			own_r := owning.rect_of(u32(idx + 1)) or {
+				assert false
+				Rect{}
+			}
+			assert ws_r == own_r
+		}
+		// Verify PaintStyle and borrowed text on first child.
+		c_fill := frame.at(2)!
+		assert c_fill.kind == .fill_rect
+		assert c_fill.node_id == 2
+		assert c_fill.style == card_style
+		c_text := frame.at(4)!
+		assert c_text.kind == .draw_text
+		assert c_text.text == 'item'
+		// Second child keeps default has_style == false.
+		c_next := frame.at(5)!
+		assert !c_next.style.has_style
+	}
+
+	// Undersized workspace fails closed without mutating valid state.
+	mut small_ws := new_layout_workspace(2)!
+	defer {
+		small_ws.destroy()
+	}
+	if _ := v.render_into(vp, mut small_ws) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	ws.destroy()
+	ws.destroy() // idempotent
+}
+
+struct DamagedWinAdapter {
+mut:
+	tid            u64 = 303
+	next_ev        UiEvent
+	emit_ev        bool
+	present_cnt    int
+	damaged_cnt    int
+	last_dirty_len int
+	last_full      bool
+	last_cmd_cnt   int
+	closed         bool
+}
+
+fn dmg_poll(self voidptr, mut ctx bctx.Context, mut out_event UiEvent) !bool {
+	_ = ctx
+	a := unsafe { &DamagedWinAdapter(self) }
+	if !a.emit_ev {
+		return false
+	}
+	out_event = a.next_ev
+	return true
+}
+
+fn dmg_present(self voidptr, frame &RenderList) ! {
+	mut a := unsafe { &DamagedWinAdapter(self) }
+	a.present_cnt++
+	a.last_cmd_cnt = frame.len()
+}
+
+fn dmg_present_damaged(self voidptr, frame &RenderFrameView, dirty []Rect, full_redraw bool) ! {
+	mut a := unsafe { &DamagedWinAdapter(self) }
+	a.damaged_cnt++
+	a.last_dirty_len = dirty.len
+	a.last_full = full_redraw
+	a.last_cmd_cnt = frame.len()
+}
+
+fn dmg_tid(self voidptr) u64 {
+	return unsafe { &DamagedWinAdapter(self) }.tid
+}
+
+fn dmg_close(self voidptr) ! {
+	mut a := unsafe { &DamagedWinAdapter(self) }
+	a.closed = true
+}
+
+// Helper isolating narrow-scalar !bool unwraps away from stack-owned defers (vlang/v#33658).
+fn run_poll_event_into_checks(mut win Window, mut ad DamagedWinAdapter, mut ctx bctx.Context) ! {
+	mut ev := UiEvent{}
+	got := win.poll_event_into(mut ctx, mut ev)!
+	assert got
+	assert ev.kind == .scroll_wheel
+	assert ev.scroll_dx == -12
+	assert ev.scroll_dy == 24
+	assert ev.modifiers == 0x0003
+
+	// When adapter returns invalid (.unset) event, out_ev remains unchanged (error-atomic).
+	ad.next_ev = UiEvent{}
+	if _ := win.poll_event_into(mut ctx, mut ev) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert ev.kind == .scroll_wheel
+
+	// When adapter returns false, out_ev remains unchanged.
+	ad.emit_ev = false
+	got_none := win.poll_event_into(mut ctx, mut ev)!
+	assert !got_none
+	assert ev.kind == .scroll_wheel
+}
+
+fn test_window_poll_event_into_and_present_damaged() ! {
+	mut v := new_view(ViewConfig{
+		max_nodes:         8
+		render_mode:       .immediate
+		glyph_cell_width:  8
+		glyph_cell_height: 16
+		max_text_bytes:    64
+	})!
+	defer {
+		v.destroy()
+	}
+	v.add_node(NodeSpec{
+		id:        1
+		direction: .column
+		align:     .stretch
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fill }
+		text:      'hello'
+		a11y:      A11yProps{ role: .window, label: 'main' }
+	})!
+	mut ws := new_layout_workspace(8)!
+	defer {
+		ws.destroy()
+	}
+	vp := Rect{ x: 0, y: 0, width: 200, height: 120 }
+	frame := v.render_into(vp, mut ws)!
+
+	// 1. Adapter WITH present_damaged_fn.
+	mut ad := DamagedWinAdapter{
+		tid:     404
+		emit_ev: true
+		next_ev: UiEvent{
+			kind:      .scroll_wheel
+			scroll_dx: -12
+			scroll_dy: 24
+			modifiers: 0x0003
+		}
+	}
+	mut win := open_window(WindowConfig{
+		title:      'dmg'
+		viewport:   vp
+		max_events: 8
+	}, WindowAdapterRef{
+		self:               &ad
+		name:               'dmg'
+		poll_fn:            dmg_poll
+		present_fn:         dmg_present
+		present_damaged_fn: dmg_present_damaged
+		thread_id_fn:       dmg_tid
+		close_fn:           dmg_close
+	})!
+	defer {
+		win.destroy()
+	}
+	assert win.supports_damaged_present()
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	run_poll_event_into_checks(mut win, mut ad, mut ctx)!
+
+	mut dirty := []Rect{len: 1}
+	unsafe { dirty.flags.set(.noslices) }
+	defer {
+		unsafe { dirty.free() }
+	}
+	dirty[0] = Rect{
+		x:      0
+		y:      0
+		width:  50
+		height: 50
+	}
+	win.present_damaged(&frame, dirty, false)!
+	assert ad.damaged_cnt == 1
+	assert ad.present_cnt == 0
+	assert ad.last_dirty_len == 1
+	assert !ad.last_full
+	assert ad.last_cmd_cnt == 3
+
+	// Invalid dirty rect fails closed before invoking adapter.
+	mut bad_dirty := []Rect{len: 1}
+	unsafe { bad_dirty.flags.set(.noslices) }
+	defer {
+		unsafe { bad_dirty.free() }
+	}
+	bad_dirty[0] = Rect{
+		x:      0
+		y:      0
+		width:  -1
+		height: 10
+	}
+	if _ := win.present_damaged(&frame, bad_dirty, false) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert ad.damaged_cnt == 1
+
+	// 2. Adapter WITHOUT present_damaged_fn -> transparent fallback to present_fn.
+	mut ad_fb := DamagedWinAdapter{
+		tid: 505
+	}
+	mut win_fb := open_window(WindowConfig{
+		title:      'fallback'
+		viewport:   vp
+		max_events: 8
+	}, WindowAdapterRef{
+		self:         &ad_fb
+		name:         'fallback'
+		poll_fn:      dmg_poll
+		present_fn:   dmg_present
+		thread_id_fn: dmg_tid
+		close_fn:     dmg_close
+	})!
+	defer {
+		win_fb.destroy()
+	}
+	assert !win_fb.supports_damaged_present()
+	win_fb.present_damaged(&frame, dirty, true)!
+	assert ad_fb.present_cnt == 1
+	assert ad_fb.damaged_cnt == 0
+	assert ad_fb.last_cmd_cnt == 3
+}
+
+fn test_hierarchical_focus_manager_and_nested_modal_traps() ! {
+	mut v := new_view(ViewConfig{
+		max_nodes:         16
+		render_mode:       .immediate
+		glyph_cell_width:  8
+		glyph_cell_height: 16
+		max_text_bytes:    64
+	})!
+	defer {
+		v.destroy()
+	}
+	// Tree:
+	// 1 (window)
+	//   2 (button, tab 1)
+	//   3 (button, tab 2)
+	//   10 (dialog outer)
+	//     11 (container)
+	//       12 (button, tab 2)
+	//       13 (button, tab 1)
+	//     20 (dialog inner)
+	//       21 (button, tab 1)
+	//   30 (dialog empty, no focusable children)
+	v.add_node(NodeSpec{
+		id:        1
+		direction: .column
+		align:     .stretch
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fill }
+		a11y:      A11yProps{ role: .window, label: 'app' }
+	})!
+	v.add_node(NodeSpec{
+		id:        2
+		parent_id: 1
+		direction: .row
+		align:     .start
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fixed, value: 20 }
+		a11y:      A11yProps{ role: .button, label: 'm1', focusable: true, tab_index: 1 }
+	})!
+	v.add_node(NodeSpec{
+		id:        3
+		parent_id: 1
+		direction: .row
+		align:     .start
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fixed, value: 20 }
+		a11y:      A11yProps{ role: .button, label: 'm2', focusable: true, tab_index: 2 }
+	})!
+	v.add_node(NodeSpec{
+		id:        10
+		parent_id: 1
+		direction: .column
+		align:     .stretch
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fixed, value: 80 }
+		a11y:      A11yProps{ role: .dialog, label: 'outer' }
+	})!
+	v.add_node(NodeSpec{
+		id:        11
+		parent_id: 10
+		direction: .row
+		align:     .start
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fixed, value: 30 }
+		a11y:      A11yProps{ role: .container }
+	})!
+	v.add_node(NodeSpec{
+		id:        12
+		parent_id: 11
+		direction: .row
+		align:     .start
+		width:     SizeConstraint{ mode: .fixed, value: 40 }
+		height:    SizeConstraint{ mode: .fixed, value: 20 }
+		a11y:      A11yProps{ role: .button, label: 'd1b', focusable: true, tab_index: 2 }
+	})!
+	v.add_node(NodeSpec{
+		id:        13
+		parent_id: 11
+		direction: .row
+		align:     .start
+		width:     SizeConstraint{ mode: .fixed, value: 40 }
+		height:    SizeConstraint{ mode: .fixed, value: 20 }
+		a11y:      A11yProps{ role: .button, label: 'd1a', focusable: true, tab_index: 1 }
+	})!
+	v.add_node(NodeSpec{
+		id:        20
+		parent_id: 10
+		direction: .column
+		align:     .stretch
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fixed, value: 30 }
+		a11y:      A11yProps{ role: .dialog, label: 'inner' }
+	})!
+	v.add_node(NodeSpec{
+		id:        21
+		parent_id: 20
+		direction: .row
+		align:     .start
+		width:     SizeConstraint{ mode: .fixed, value: 40 }
+		height:    SizeConstraint{ mode: .fixed, value: 20 }
+		a11y:      A11yProps{ role: .button, label: 'd2x', focusable: true, tab_index: 1 }
+	})!
+	v.add_node(NodeSpec{
+		id:        30
+		parent_id: 1
+		direction: .column
+		align:     .stretch
+		width:     SizeConstraint{ mode: .fill }
+		height:    SizeConstraint{ mode: .fixed, value: 20 }
+		a11y:      A11yProps{ role: .dialog, label: 'empty' }
+	})!
+
+	mut fm := new_focus_manager(&v)!
+	defer {
+		fm.destroy()
+	}
+
+	// Non-dialog node rejected for modal trap.
+	if _ := fm.push_modal_trap(11) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_accessibility_invalid
+		errors.destroy_error(err)
+	}
+	// Missing node rejected.
+	if _ := fm.push_modal_trap(999) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_found
+		errors.destroy_error(err)
+	}
+	// Pop on empty trap stack fails closed.
+	if _ := fm.pop_modal_trap() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_found
+		errors.destroy_error(err)
+	}
+
+	fm.set_focus(3)!
+	assert (fm.focused_id() or { u32(0) }) == 3
+
+	// Push outer dialog (10): traps focus to {13, 21, 12} by tab_index (1, 1, 2).
+	fm.push_modal_trap(10)!
+	assert fm.modal_trap_depth() == 1
+	assert fm.focusable_count() == 3
+	assert (fm.focused_id() or { u32(0) }) == 13
+	// Outside button cannot be focused while trapped.
+	if _ := fm.set_focus(2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_found
+		errors.destroy_error(err)
+	}
+	// Duplicate active trap rejected.
+	if _ := fm.push_modal_trap(10) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_node
+		errors.destroy_error(err)
+	}
+	fm.set_focus(12)!
+	assert (fm.focused_id() or { u32(0) }) == 12
+
+	// Push nested inner dialog (20): traps strictly to {21}.
+	fm.push_modal_trap(20)!
+	assert fm.modal_trap_depth() == 2
+	assert fm.focusable_count() == 1
+	assert (fm.focused_id() or { u32(0) }) == 21
+	assert (fm.focus_next() or { u32(0) }) == 21
+	assert (fm.focus_prev() or { u32(0) }) == 21
+
+	// Pop inner dialog -> restores focus to 12 inside outer dialog.
+	fm.pop_modal_trap()!
+	assert fm.modal_trap_depth() == 1
+	assert (fm.focused_id() or { u32(0) }) == 12
+
+	// Pop outer dialog -> restores focus to 3 in main view.
+	fm.pop_modal_trap()!
+	assert fm.modal_trap_depth() == 0
+	assert (fm.focused_id() or { u32(0) }) == 3
+
+	// Empty dialog clears focus while trapped, then restores 3 on pop.
+	fm.push_modal_trap(30)!
+	assert fm.focusable_count() == 0
+	assert fm.focused_id() == none
+	assert fm.focus_next() == none
+	fm.pop_modal_trap()!
+	assert (fm.focused_id() or { u32(0) }) == 3
+}
+
+fn test_ime_preedit_lifecycle_and_validation() ! {
+	if _ := new_ime_preedit(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	mut ime := new_ime_preedit(32)!
+	defer {
+		ime.destroy()
+	}
+	assert ime.is_valid()
+	assert ime.state() == .inactive
+	assert ime.capacity() == 32
+
+	// Update before begin fails closed.
+	if _ := ime.update('abc', 3, 0, 3) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	ime.begin()!
+	assert ime.state() == .composing
+	// Double begin fails closed.
+	if _ := ime.begin() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// Valid multibyte UTF-8 preedit: '日本語' (9 bytes, 3 bytes each).
+	ime.update('日本語', 3, 0, 6)!
+	assert ime.len() == 9
+	pv := ime.view()!
+	assert pv.state == .composing
+	assert pv.bytes.len() == 9
+	assert pv.cursor == 3
+	assert pv.sel_start == 0
+	assert pv.sel_end == 6
+
+	// Splitting a UTF-8 codepoint at cursor=1 fails atomically (keeps previous preedit).
+	if _ := ime.update('日本語', 1, 0, 3) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert ime.len() == 9
+
+	// Invalid UTF-8 bytes fail closed atomically.
+	mut bad_bytes := []u8{len: 2}
+	unsafe { bad_bytes.flags.set(.noslices) }
+	defer {
+		unsafe { bad_bytes.free() }
+	}
+	bad_bytes[0] = 0xff
+	bad_bytes[1] = 0xfe
+	bad_str := unsafe { tos(bad_bytes.data, bad_bytes.len) }
+	if _ := ime.update(bad_str, 0, 0, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert ime.len() == 9
+
+	// Destination too small fails atomically and preserves .composing state.
+	mut small_dst := []u8{len: 4}
+	unsafe { small_dst.flags.set(.noslices) }
+	defer {
+		unsafe { small_dst.free() }
+	}
+	if _ := ime.commit_into(mut small_dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert ime.state() == .composing
+
+	// Sufficient destination commits and returns to .inactive.
+	mut dst := []u8{len: 16}
+	unsafe { dst.flags.set(.noslices) }
+	defer {
+		unsafe { dst.free() }
+	}
+	written := ime.commit_into(mut dst)!
+	assert written == 9
+	assert ime.state() == .inactive
+	assert ime.len() == 0
+	assert dst[0] == 0xe6 && dst[1] == 0x97 && dst[2] == 0xa5
+
+	// Cancel resets composing session cleanly.
+	ime.begin()!
+	ime.update('ok', 2, 0, 2)!
+	ime.cancel()!
+	assert ime.state() == .inactive
+	assert ime.len() == 0
+
+	ime.destroy()
+	ime.destroy() // idempotent
+}
+
+struct ConcurrentWinAdapter {
+	dummy int
+}
+
+fn current_tid() u64 {
+	$if windows {
+		return u64(C.GetCurrentThreadId())
+	} $else {
+		return u64(C.pthread_self())
+	}
+}
+
+fn conc_poll(self voidptr, mut ctx bctx.Context, mut out_event UiEvent) !bool {
+	_ = self
+	_ = ctx
+	_ = out_event
+	return false
+}
+
+fn conc_present(self voidptr, frame &RenderList) ! {
+	_ = self
+	_ = frame
+}
+
+fn conc_tid(self voidptr) u64 {
+	_ = self
+	return current_tid()
+}
+
+fn conc_close(self voidptr) ! {
+	_ = self
+}
+
+struct ConcurrentProbeResult {
+mut:
+	cross_err int
+}
+
+struct ConcurrentProbeArgs {
+mut:
+	win_ptr &Window                = unsafe { nil }
+	res_ptr &ConcurrentProbeResult = unsafe { nil }
+}
+
+fn concurrent_window_probe(args ConcurrentProbeArgs) {
+	mut win := args.win_ptr
+	mut res := args.res_ptr
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	for i := 0; i < 32; i++ {
+		_ = win.is_valid()
+		_ = win.health_status()
+		mut ev := UiEvent{}
+		if _ := win.poll_event_into(mut ctx, mut ev) {
+			res.cross_err = -1
+		} else {
+			res.cross_err = errors.code_of(err)
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn poll_main_thread_loop(mut win Window, mut ctx bctx.Context) ! {
+	mut ev := UiEvent{}
+	for i := 0; i < 32; i++ {
+		_ = win.poll_event_into(mut ctx, mut ev)!
+		assert win.health_status() == app.HealthStatus.healthy
+	}
+}
+
+fn test_window_concurrent_health_and_affinity_tsan() ! {
+	mut ad := &ConcurrentWinAdapter{}
+	defer {
+		unsafe { free(ad) }
+	}
+	mut win := &Window{}
+	w_val := open_window(WindowConfig{
+		title:      'tsan-win'
+		viewport:   Rect{ width: 320, height: 240 }
+		max_events: 8
+	}, WindowAdapterRef{
+		self:         ad
+		name:         'conc'
+		poll_fn:      conc_poll
+		present_fn:   conc_present
+		thread_id_fn: conc_tid
+		close_fn:     conc_close
+	})!
+	unsafe {
+		*win = w_val
+	}
+	defer {
+		win.destroy()
+		unsafe { free(win) }
+	}
+
+	mut res := &ConcurrentProbeResult{}
+	defer {
+		unsafe { free(res) }
+	}
+	t := spawn concurrent_window_probe(ConcurrentProbeArgs{
+		win_ptr: win
+		res_ptr: res
+	})
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	poll_main_thread_loop(mut win, mut ctx)!
+	t.wait()
+	assert res.cross_err == err_thread_affinity
+	win.close()!
+}
