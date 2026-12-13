@@ -62,7 +62,7 @@ else
         fi
         if [ -f "$name.v" ]; then
             cp -- "$name.v" "$payload/"
-            for d in ui terminal media ecs documents plugins examples; do
+            for d in ui terminal media ecs documents plugins raster examples; do
                 [ -d "$d" ] || die "Missing required module directory: $d"
                 find "$d" -type f -name '*.v' ! -name '*_test.v' \
                     -exec cp --parents -t "$payload" -- {} +
