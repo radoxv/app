@@ -120,6 +120,7 @@ composition, health probes, terminal rendering, and media/plugin flows
 | [ECS](docs/modules/ecs.md) | `import app.ecs` | Generational SoA archetype `World`, mutation-invalidated `QueryCursor`, stage scheduler |
 | [Documents](docs/modules/documents.md) | `import app.documents` | Bounded text/Markdown/JSON page ingestion, grapheme and token chunking |
 | [Plugins](docs/modules/plugins.md) | `import app.plugins` | SemVer/ABI/SHA-256 plugin host with capability checks and mandatory sandbox isolation |
+| [Raster](docs/modules/raster.md) | `import app.raster` | Pure-V RGBA8 software SDF rasterizer, disjoint multi-rect damage, `SoftwareWindowAdapter` |
 
 ## Scope & Limits
 

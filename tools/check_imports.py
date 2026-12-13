@@ -88,6 +88,13 @@ ALLOWED_RUNTIME_IMPORTS = {
         'security.updates',
         'sync',
     },
+    'app.raster': {
+        'app.ui',
+        'base.context',
+        'base.errors',
+        'math',
+        'memory',
+    },
 }
 
 EXPECTED_MODULES = set(ALLOWED_RUNTIME_IMPORTS.keys())
