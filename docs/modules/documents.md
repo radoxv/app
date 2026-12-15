@@ -32,7 +32,7 @@ either UAX #29 graphemes (`codec.text`) or versioned tokens
 
 ## Public API Summary
 
-- Enums (`.unset` first): `DocumentFormat`, `CoordOrigin`, `CoordUnit`, `ChunkMode`
+- Enums (`.unset` first): `DocumentFormat`, `CoordOrigin`, `CoordUnit`, `ChunkMode`, `DiffOpKind`
 - Coordinates & spans: `CoordSpace` (`validate() !`), `SpanBox` (`validate(space) !`), `TextSpanView`, `PageView` (`page_number`, `coord_space`, `span_count`, `span_at(i) !TextSpanView`, `text_view() string`)
 - Document & ingestion:
   - `OpenConfig` (`format`, `max_input_bytes`, `max_pages`, `max_spans_per_page`, `default_coords`, `validate() !`)
@@ -47,11 +47,40 @@ either UAX #29 graphemes (`codec.text`) or versioned tokens
   - `Chunk` (value type: `index`, `byte_start`, `byte_end`, `unit_start`, `unit_end`, `overlap_units`, `page_index`, `byte_range() !types.Range[int]`)
   - `ChunkList` (`len`, `at(i) !Chunk`, `slice_text(src string, i int) !string`, `destroy`)
   - `Chunker` (`new_chunker`, `split(text string) !ChunkList`, `split_document(doc &Document) !ChunkList`, `destroy`)
+- Myers $O(ND)$ Sequence, Line, Token & Document Diff (`documents/diff.v`):
+  - `DiffConfig` (`max_items`, `max_d`, `max_trace_bytes`, `validate() !` with checked $2D+1$ / coordinate overflow guards)
+  - `DiffOp` (value type: `kind`, `old_start`, `old_end`, `new_start`, `new_end`, `insert_offset`)
+  - `DiffScript` (`is_valid`, `distance`, `old_len`, `new_len`, `op_count`, `op_at(i) !DiffOp`, `inserted_count`, `inserted_view(i) !string`, `trace_bytes`, `destroy`)
+  - `DiffSequence` (`is_valid`, `len`, `at(i) !string`, `destroy`)
+  - `diff_sequences(old_items []string, new_items []string, cfg DiffConfig) !DiffScript`
+  - `apply_diff_sequences(old_items []string, script &DiffScript) !DiffSequence`
+  - `diff_lines(old_text string, new_text string, cfg DiffConfig) !DiffScript`
+  - `apply_diff_lines(old_text string, script &DiffScript) !string`
+  - `diff_tokens(old_text string, new_text string, ana_cfg analyzer.AnalyzerConfig, cfg DiffConfig) !DiffScript`
+  - `diff_document_lines(old_doc &Document, new_doc &Document, cfg DiffConfig) !DiffScript`
 
 ## Ownership, Concurrency & Honest Boundaries
 
 - `PageView` and `TextSpanView` borrow from their owning `Document` with 0 heap
   allocation and must not outlive `doc.destroy()`.
+- `DiffScript` and `DiffSequence` are single-owner types with idempotent
+  `destroy()` under `-gc none`; `DiffScript.inserted_view(i)` and
+  `DiffSequence.at(i)` return borrowed views valid until `destroy()`.
+- `diff_*` uses a parity-compressed triangular fixed-block trace arena
+  ($\frac{(D+1)(D+2)}{2}$ `i32` slots, effective triangular ceiling
+  $D \le 65{,}534$) freed before return; allocated `i32` backing storage never
+  exceeds `max_trace_bytes` (zero geometric doubling overgrowth), and calls
+  fail closed with `err_limit_exceeded` whenever minimum distance exceeds
+  `max_d` or trace requirements exceed `max_trace_bytes`.
+- `apply_diff_sequences` and `apply_diff_lines` verify both element count and
+  a length-delimited 64-bit FNV-1a content digest of the old sequence
+  (`err_invalid_input` on mismatch). `diff_lines` preserves LF, CRLF, and
+  absent trailing newlines for exact byte-for-byte `apply_diff_lines`
+  round-trips; `diff_tokens` operates on `search.analyzer`-normalized terms
+  (round-trippable via `apply_diff_sequences` over the normalized token stream,
+  not raw source text); `diff_document_lines` flattens per-page lines across
+  all pages (page-break-insensitive; applicable via `apply_diff_sequences` over
+  the same flattened per-page line sequence).
 - Built-in parsers cover `.plain_text`, `.markdown_structured`, and
   `.json_pages` (`codec.json.parse(..., .reject)`). External binary formats
   (PDF/DOCX/OCR) cross `FormatAdapterRef`; `has_builtin_pdf_parser()` returns

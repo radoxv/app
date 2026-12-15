@@ -40,10 +40,13 @@ reference oracles that never share production predicates.
 - **Display Width Additivity & Bound:** for ASCII strings, `display_width(s) == s.len`;
   for CJK wide characters, each codepoint adds `2`; combining marks add `0`;
   every rendered `Table` line satisfies `display_width(line) <= width`.
-- **Screen Diff Idempotence & Zero-Color Guarantee:** calling `draw_diff_into`
-  twice without mutating the back buffer emits `0` bytes on the second call;
-  under `NO_COLOR` or `.non_tty` or `.json_machine`, emitted bytes never
-  contain `\x1b[`.
+- **Screen Diff Idempotence, ANSI RLE Equivalence & Zero-Color Guarantee:**
+  calling `draw_diff_into` twice without mutating the back buffer emits `0`
+  bytes on the second call; under `NO_COLOR` or `.non_tty` or `.json_machine`,
+  emitted bytes stay `y,x:c\n` and never contain `\x1b[`; when color is
+  enabled, decoding the RLE ANSI stream on an independent VT/ANSI emulator
+  reproduces the exact cell-by-cell `(cluster, width, fg, bg)` grid of the
+  uncompressed emitter and ends with SGR reset (`\x1b[0m`).
 - **Progress Silence & Rate-Limit Law:** under `.json_machine` or `.non_tty`,
   `Progress.update_into` emits `0` bytes for all values; in interactive human
   mode, updates separated by `< min_interval_ns` (except completion) emit `0`
@@ -99,6 +102,12 @@ reference oracles that never share production predicates.
 - **Coordinate Space Validity:** every extracted `TextSpanView` satisfies
   `0 <= x`, `0 <= y`, `x + width <= page_width`, and `y + height <= page_height`
   under exact rounding-safe floating-point subtraction.
+- **Myers $O(ND)$ Minimality, Monotonicity & Lossless Round-Trip:** across
+  seeded randomized sequence and line-text pairs (including CRLF, absent/present
+  trailing newlines, empty tokens, and repetitions), `DiffScript.distance()`
+  equals an independent Wagner–Fischer $O(NM)$ DP oracle, all `DiffOp` spans
+  are strictly contiguous, monotonic, and coalesced, and
+  `apply_diff_sequences` / `apply_diff_lines` reproduce the target identically.
 
 ## 7. `app.plugins`
 

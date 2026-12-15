@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "app-terminal"
-intent = "Verify app.terminal: fail-closed TerminalCaps honoring NO_COLOR/non-TTY/JSON, CLI argument parsing with strict stdout/stderr separation and stable POSIX exit codes, Unicode East Asian and combining display_width, width-bounded text and JSON Table rendering, diff-rendering Screen, and silent/rate-limited Progress."
+intent = "Verify app.terminal: fail-closed TerminalCaps honoring NO_COLOR/non-TTY/JSON, CLI argument parsing with strict stdout/stderr separation and stable POSIX exit codes, Unicode East Asian and combining display_width, width-bounded text and JSON Table rendering, diff-rendering Screen with colored ANSI SGR run-length encoding and byte-exact NO_COLOR output, and silent/rate-limited Progress."
 
 [use]
 profile = "app-api@1"
@@ -112,6 +112,16 @@ when.operation = "term_progress_rate_limit"
 then.ok = true
 then.error_code = ""
 then.text_output = "1,0,1,1"
+
+[cases.screen-diff-color-rle-coalesces-sgr-and-resets-cleanly]
+at = ["unit"]
+writes = []
+when.operation = "term_screen_diff_color_rle"
+then.ok = true
+then.error_code = ""
+then.int_output = 6
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:ad5959d49c71"

@@ -373,6 +373,53 @@ fn run_terminal_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			c4 := if o4.emitted { '1' } else { '0' }
 			text_out = '${c1},${c2},${c3},${c4}'
 		}
+		'term_screen_diff_color_rle' {
+			mut scr := terminal.new_screen(terminal.ScreenConfig{
+				width:           10
+				height:          2
+				caps:            term_default_caps()
+				max_frame_bytes: 512
+			})!
+			defer {
+				scr.destroy()
+			}
+			scr.write_text(0, 0, 'abc', 42, 17, 0)!
+			scr.write_text(3, 0, 'def', 99, 17, 0)!
+			mut dst := []u8{len: 512}
+			defer {
+				unsafe { dst.free() }
+			}
+			rep := scr.draw_diff_into(mut dst)!
+			int_out = i64(rep.changed_cells)
+			out_s := unsafe { tos(dst.data, rep.bytes_written) }
+			mut csi_count := 0
+			for i := 0; i + 1 < rep.bytes_written; i++ {
+				if dst[i] == 0x1b && dst[i + 1] == `[` {
+					csi_count++
+				}
+			}
+			// 6 cells with 2 runs sharing bg=17 -> CUP(1,1), SGR(0;42,17), SGR(fg 99), SGR(0) = 4 CSI seqs
+			bool_out = rep.color_emitted && csi_count == 4
+				&& out_s == '\x1b[1;1H\x1b[0;38;5;42;48;5;17mabc\x1b[38;5;99mdef\x1b[0m'
+
+			// Verify NO_COLOR remains exact y,x:c\n format
+			mut nc := terminal.new_screen(terminal.ScreenConfig{
+				width:           8
+				height:          2
+				caps:            terminal.TerminalCaps{
+					...term_default_caps()
+					no_color_env: true
+				}
+				max_frame_bytes: 256
+			})!
+			defer {
+				nc.destroy()
+			}
+			nc.write_text(0, 0, 'hi', 42, 17, 0)!
+			r_nc := nc.draw_diff_into(mut dst)!
+			nc_s := unsafe { tos(dst.data, r_nc.bytes_written) }
+			bool_sec = !r_nc.color_emitted && nc_s == '0,0:h\n0,1:i\n'
+		}
 		else {
 			return error('unknown operation: ${op}')
 		}
@@ -420,6 +467,7 @@ fn test_app_terminal_contract() ! {
 		'screen-diff-renders-changes-then-zero-bytes-unchanged-and-no-ansi-under-no-color',
 		'progress-silent-in-json-machine-and-non-tty-modes',
 		'progress-rate-limits-interactive-redraws-on-manual-clock',
+		'screen-diff-color-rle-coalesces-sgr-and-resets-cleanly',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'app-terminal'

@@ -50,4 +50,12 @@ rate-limited `Progress` that never pollutes machine-readable output.
   100% testable.
 - `Table.render_into`, `Screen.draw_diff_into`, and `Progress.update_into`
   check `dst.len` upfront and leave `dst` untouched on `err_buffer_too_small`.
+- When `caps.effective_color() != .disabled`, `Screen.draw_diff_into` applies
+  run-length encoding of SGR `fg`/`bg` style changes (beginning with
+  `\x1b[0;38;5;...` to clear any externally inherited SGR attributes) and safe
+  same-row cursor elision only when both adjacent cells are unambiguous width-1
+  printable ASCII (`0x20..0x7e`, no stored cluster) strictly before
+  `min(cfg.width, caps.width)`, with a single trailing `\x1b[0m` reset at frame
+  end; when color is disabled (`NO_COLOR`, `.non_tty`, `.disabled`, or
+  `.json_machine`), output remains byte-for-byte `y,x:c\n`.
 - Directory name `terminal/` avoids shadowing `vlib/term`.
