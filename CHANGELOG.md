@@ -4,6 +4,45 @@ All notable changes to `radoxv/app` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- Submodule `app.documents` (`160500..160599`):
+  - Add bounded, deterministic Myers $O(ND)$ sequence, line, token, and
+    multi-page document diffing (`documents/diff.v`) with zero external
+    dependencies beyond existing Phase-07 imports: `DiffOpKind`, `DiffConfig`
+    (fail-closed zero validation and checked $2D+1$ / coordinate overflow
+    bounds), `DiffOp`, owning `DiffScript` and `DiffSequence` with idempotent
+    `destroy()` under `-gc none`, `diff_sequences`, `apply_diff_sequences`,
+    `diff_lines`, `apply_diff_lines` (preserving exact LF, CRLF, and absent
+    trailing newlines for lossless round-trips), `diff_tokens` (over
+    `search.analyzer`), and `diff_document_lines`.
+  - Enforce explicit `max_items`, `max_d`, and fixed-block parity-compressed
+    triangular `max_trace_bytes` caps fail-closed with `err_limit_exceeded`
+    (`160506`) without geometric doubling overgrowth, verify base sequence
+    length and 64-bit FNV-1a digest on `apply_diff_*`, include
+    `documents/diff_test.v` in `make tsan`, and add randomized Wagner–Fischer
+    $O(NM)$ DP minimality and round-trip differential oracle laws
+    (`documents/documents_laws_test.v`).
+- Submodule `app.terminal` (`160200..160299`):
+  - Add run-length encoding of ANSI SGR style changes (`fg`/`bg` delta SGR,
+    initial `\x1b[0;38;5;...` clean-entry reset) and safe same-row cursor
+    elision (strictly requiring width-1 printable ASCII on both sides of an
+    elided boundary and `x + 1 < min(cfg.width, caps.width)`) exclusively on
+    the `use_color == true` branch of `Screen.draw_diff_into`, emitting a
+    single clean `\x1b[0m` reset at frame end while keeping the `NO_COLOR`
+    (`y,x:c\n`) output path intact byte-for-byte.
+  - Add an independent VT/ANSI terminal emulator differential oracle
+    (`terminal/terminal_test.v`, `terminal/terminal_laws_test.v`) verifying
+    cell-by-cell `(cluster, width, fg, bg)` parity across wide/combining
+    graphemes, wide-to-narrow overwrites, last-column writes, and error
+    atomicity under `max_frame_bytes` / undersized `dst`.
+- DRIFT contracts, CI & release workflows (8 contracts / 101 cases):
+  - Extend `.drift/contracts/app-documents.toml` (+4 additive cases: 15 total)
+    and `.drift/contracts/app-terminal.toml` (+1 additive case: 12 total) with
+    matching `-gc none` bridge proofs in `tools/drift/tests/`.
+  - Update `v_deps` pins in `.github/workflows/ci.yml` and enable
+    `attach_drift_evidence: true` in `.github/workflows/release.yml`.
+
 ## 0.2.0
 
 - Enable CI ThreadSanitizer (`run_tsan: true`) and make `make tsan` fail closed

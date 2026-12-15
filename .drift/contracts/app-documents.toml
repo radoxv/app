@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "app-documents"
-intent = "Verify app.documents: fail-closed OpenConfig and CoordSpace validation, bounded byte and file ingestion without os.stat, valid page indexing, explicit layout SpanBox coordinates in plain_text/markdown_structured/json_pages and FormatAdapterRef, and deterministic UTF-8-boundary-preserving overlapping grapheme and search.analyzer token chunking."
+intent = "Verify app.documents: fail-closed OpenConfig/CoordSpace/DiffConfig validation, bounded byte and file ingestion without os.stat, valid page indexing, explicit layout SpanBox coordinates in plain_text/markdown_structured/json_pages and FormatAdapterRef, deterministic UTF-8-boundary-preserving overlapping grapheme and search.analyzer token chunking, and bounded Myers O(ND) sequence/line/token diffing with lossless apply."
 
 [use]
 profile = "app-api@1"
@@ -111,6 +111,43 @@ then.error_code = ""
 then.int_output = 10
 then.text_output = "hello file"
 then.status = "valid_ok|oversize_160506"
+
+[cases.myers-diff-lines-minimal-distance-and-lossless-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "doc_diff_lines_roundtrip"
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.myers-diff-tokens-uses-search-analyzer-and-roundtrips]
+at = ["unit"]
+writes = []
+when.operation = "doc_diff_tokens_roundtrip"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+
+[cases.myers-diff-exceeding-max-d-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "doc_diff_max_d_exceeded"
+then.ok = false
+then.error_code = "160506"
+then.category = "limit_exceeded"
+
+[cases.myers-diff-zero-config-and-trace-budget-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "doc_diff_zero_cfg_and_trace_cap"
+then.ok = true
+then.error_code = ""
+then.int_output = 160501
+then.int_secondary = 160506
+then.bool_output = true
 
 [approval]
 behavior_ref = "dr2b:7444aa3d1e27"

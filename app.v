@@ -9,7 +9,7 @@ import observe
 import sync
 
 // version matches v.mod.
-pub const version = '0.2.0'
+pub const version = '0.3.0'
 
 // Local stable error codes for root module app (160000..160099).
 pub const err_invalid_config = 160001

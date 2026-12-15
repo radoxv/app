@@ -289,6 +289,150 @@ fn run_documents_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			status = if over_ok { 'valid_ok|oversize_160506' } else { 'bad' }
 		}
+		'doc_diff_lines_roundtrip' {
+			old_t := 'a\r\nb\r\nc'
+			new_t := 'a\r\nx\r\nc\n'
+			mut sc := documents.diff_lines(old_t, new_t, documents.DiffConfig{
+				max_items:       64
+				max_d:           16
+				max_trace_bytes: 65536
+			})!
+			defer {
+				sc.destroy()
+			}
+			int_out = i64(sc.distance())
+			rebuilt := documents.apply_diff_lines(old_t, &sc)!
+			defer {
+				if rebuilt != '' {
+					unsafe { rebuilt.free() }
+				}
+			}
+			mut mono_ok := rebuilt == new_t && sc.op_count() > 0
+			mut cur_old := 0
+			mut cur_new := 0
+			for i := 0; i < sc.op_count(); i++ {
+				dop := sc.op_at(i)!
+				if dop.old_start != cur_old || dop.new_start != cur_new {
+					mono_ok = false
+				}
+				cur_old = dop.old_end
+				cur_new = dop.new_end
+			}
+			bool_out = mono_ok && cur_old == sc.old_len() && cur_new == sc.new_len()
+			mut sc2 := documents.diff_lines(old_t, new_t, documents.DiffConfig{
+				max_items:       64
+				max_d:           16
+				max_trace_bytes: 65536
+			})!
+			defer {
+				sc2.destroy()
+			}
+			mut det_ok := sc.op_count() == sc2.op_count()
+			for i := 0; i < sc.op_count() && det_ok; i++ {
+				if sc.op_at(i)! != sc2.op_at(i)! {
+					det_ok = false
+				}
+			}
+			bool_sec = det_ok
+		}
+		'doc_diff_tokens_roundtrip' {
+			ana_cfg := analyzer.AnalyzerConfig{
+				version:            .v1
+				tokenizer:          .unicode_word
+				normalize:          .nfc
+				case_fold:          .ascii_lower
+				min_token_bytes:    1
+				max_token_bytes:    64
+				max_tokens_per_doc: 128
+				max_input_bytes:    4096
+				max_output_bytes:   8192
+				max_combining_run:  8
+				max_stopwords:      0
+			}
+			mut sc := documents.diff_tokens('Alpha Beta Gamma', 'alpha delta gamma',
+				ana_cfg, documents.DiffConfig{
+					max_items:       64
+					max_d:           16
+					max_trace_bytes: 65536
+				})!
+			defer {
+				sc.destroy()
+			}
+			int_out = i64(sc.distance())
+			old_toks := ['alpha', 'beta', 'gamma']
+			defer {
+				unsafe { (&array(&old_toks)).free() }
+			}
+			mut seq := documents.apply_diff_sequences(old_toks, &sc)!
+			defer {
+				seq.destroy()
+			}
+			bool_out = seq.len() == 3 && seq.at(0)! == 'alpha' && seq.at(1)! == 'delta'
+				&& seq.at(2)! == 'gamma'
+		}
+		'doc_diff_max_d_exceeded' {
+			a := ['a', 'b']
+			b := ['x', 'y']
+			defer {
+				unsafe {
+					(&array(&a)).free()
+					(&array(&b)).free()
+				}
+			}
+			if _ := documents.diff_sequences(a, b, documents.DiffConfig{
+				max_items:       16
+				max_d:           3
+				max_trace_bytes: 4096
+			})
+			{
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'doc_diff_zero_cfg_and_trace_cap' {
+			if _ := (documents.DiffConfig{}).validate() {
+				int_out = 0
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			a := ['a', 'b']
+			b := ['x', 'y']
+			defer {
+				unsafe {
+					(&array(&a)).free()
+					(&array(&b)).free()
+				}
+			}
+			if _ := documents.diff_sequences(a, b, documents.DiffConfig{
+				max_items:       16
+				max_d:           10
+				max_trace_bytes: 32
+			})
+			{
+				int_sec = 0
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut ov_rejected := false
+			if _ := (documents.DiffConfig{
+				max_items:       16
+				max_d:           max_i32
+				max_trace_bytes: 4096
+			}).validate()
+			{
+				ov_rejected = false
+			} else {
+				ov_rejected = errors.code_of(err) == documents.err_invalid_config
+				errors.destroy_error(err)
+			}
+			bool_out = ov_rejected
+		}
 		else {
 			return error('unknown operation: ${op}')
 		}
@@ -336,6 +480,10 @@ fn test_app_documents_contract() ! {
 		'grapheme-chunker-preserves-utf8-boundaries-and-exact-overlap',
 		'token-chunker-uses-search-analyzer-windows-with-offsets',
 		'bounded-file-open-reads-exact-bytes-and-rejects-oversized-file',
+		'myers-diff-lines-minimal-distance-and-lossless-roundtrip',
+		'myers-diff-tokens-uses-search-analyzer-and-roundtrips',
+		'myers-diff-exceeding-max-d-fails-closed',
+		'myers-diff-zero-config-and-trace-budget-fail-closed',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'app-documents'

@@ -38,7 +38,7 @@ is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `app.terminal` | `Cli`, `ParsedArgs`, `CliStreams`, `RunOutcome`, `Table`, `Screen`, `Progress` |
 | `app.media` | `Frame`, `AudioBuffer`, `Decoder`, `Encoder`, `RawFrameCodec`, `FramePipe` |
 | `app.ecs` | `World`, `QueryCursor`, `Schedule`, `SchedulePlan` |
-| `app.documents` | `Document`, `DocumentBuilder`, `ChunkList`, `Chunker` |
+| `app.documents` | `Document`, `DocumentBuilder`, `ChunkList`, `Chunker`, `DiffScript`, `DiffSequence` |
 | `app.plugins` | `Manifest`, `Host`, `CallResult`, `UnloadReport` |
 
 ### Pure Value Types (0 Heap Allocations)
@@ -47,7 +47,7 @@ is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 `terminal.DiffReport`, `terminal.ProgressOutcome`, `media.TimeBase`,
 `media.FrameSpec`, `media.AudioSpec`, `ecs.Entity`, `ecs.ComponentId`,
 `ecs.RunStats`, `documents.CoordSpace`, `documents.SpanBox`, `documents.Chunk`,
-`plugins.PluginHandle`, and all enum discriminants allocate 0 bytes.
+`documents.DiffOp`, `plugins.PluginHandle`, and all enum discriminants allocate 0 bytes.
 
 ## 2. V 0.5.3 `-gc none` Safeguards
 

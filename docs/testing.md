@@ -10,7 +10,7 @@ Every module carries three complementary verification layers using native V
    seeds against independent reference oracles covering all laws listed in
    [`docs/laws.md`](laws.md).
 3. **DRIFT bridge & contract-mutant suites (`tools/drift/tests/*_drift_test.v`):**
-   bind all 96 cases across `.drift/contracts/app-*.toml` through the vendored
+   bind all 101 cases across `.drift/contracts/app-*.toml` through the vendored
    `drift_v` bridge (`PROVENANCE.sha256` verified) under `-W -gc none`.
 
 ## Gate Stages
@@ -23,7 +23,7 @@ Every module carries three complementary verification layers using native V
 | `make fmt` / `make vet` | `v fmt -verify` and `v vet` across all `.v` files including `*_test.v` | Zero formatting or vet diagnostics |
 | `make test` | Native unit, law tests, and runnable `examples/*/main.v` | Default GC correctness on host OS |
 | `make lsan` | Every `*_test.v` and `examples/*/main.v` under `-gc none` + Linux GCC ASan/LSan/UBSan | 0 leaks and 0 UB on exercised paths |
-| `make tsan` | Concurrent `*_test.v` suites (`app_test.v`, `ui/ui_test.v`, `media/media_test.v`, `plugins/plugins_test.v`) under `-gc none` + Linux GCC TSan (`setarch -R`) | 0 data races on exercised concurrent paths (enabled in CI via `run_tsan: true`) |
+| `make tsan` | Concurrent `*_test.v` suites (`app_test.v`, `ui/ui_test.v`, `media/media_test.v`, `plugins/plugins_test.v`, `documents/diff_test.v`) under `-gc none` + Linux GCC TSan (`setarch -R`) | 0 data races on exercised concurrent paths (enabled in CI via `run_tsan: true`) |
 | `make lint` | `vlint` (`vlint.toml` v2, `--fail-on-warn --check-suppressions`) | 0 static memory/FFI/build diagnostics |
 | `make drift-check` / `make drift-gate` | Schema check, contract verification, and contract-mutant killing | Scoped contract proof; owner approval required for release |
 

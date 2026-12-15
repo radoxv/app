@@ -1727,7 +1727,12 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 		}
 	}
 	use_color := s.cfg.caps.effective_color() != .disabled
-	mut out := []u8{cap: 256}
+	est_cap := if use_color { changed * 4 + 64 } else { changed * 8 + 64 }
+	mut init_cap := if est_cap < 256 { 256 } else { est_cap }
+	if init_cap > s.cfg.max_frame_bytes {
+		init_cap = s.cfg.max_frame_bytes
+	}
+	mut out := []u8{cap: init_cap}
 	unsafe {
 		out.flags.set(.noslices)
 	}
@@ -1736,7 +1741,14 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 			unsafe { out.free() }
 		}
 	}
+	// Restrict cursor elision to the physical terminal margin (min of logical screen and caps width).
+	safe_width := if s.cfg.caps.width < s.cfg.width { s.cfg.caps.width } else { s.cfg.width }
+	mut style_active := false
+	mut cur_fg := u8(0)
+	mut cur_bg := u8(0)
 	for y := 0; y < s.cfg.height; y++ {
+		mut cursor_valid := false
+		mut cur_x := 0
 		for x := 0; x < s.cfg.width; x++ {
 			idx := y * s.cfg.width + x
 			if s.front[idx] == s.back[idx] && s.front_clusters[idx] == s.back_clusters[idx] {
@@ -1747,37 +1759,93 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 				continue
 			}
 			if use_color {
-				append_str_buf(mut out, '\x1b[')
-				append_u64_buf(mut out, u64(y + 1))
-				out << `;`
-				append_u64_buf(mut out, u64(x + 1))
-				append_str_buf(mut out, 'H\x1b[38;5;')
-				append_u64_buf(mut out, u64(c.fg))
-				append_str_buf(mut out, ';48;5;')
-				append_u64_buf(mut out, u64(c.bg))
-				out << `m`
+				// Only omit CUP when BOTH the preceding cell and the current cell are
+				// unambiguous width-1 printable ASCII (0x20..0x7e) with no stored cluster,
+				// preventing UAX #29 GB9 extender concatenation or width desync.
+				cur_ascii_safe := s.back_clusters[idx].len == 0 && c.width == 1
+					&& c.rune_val >= 0x20 && c.rune_val <= 0x7e
+				if !cursor_valid || !cur_ascii_safe || cur_x != x {
+					append_str_buf(mut out, '\x1b[')
+					append_u64_buf(mut out, u64(y + 1))
+					out << `;`
+					append_u64_buf(mut out, u64(x + 1))
+					out << `H`
+				}
+				if !style_active {
+					// Leading 0 clears any externally inherited SGR attributes at frame entry.
+					append_str_buf(mut out, '\x1b[0;38;5;')
+					append_u64_buf(mut out, u64(c.fg))
+					append_str_buf(mut out, ';48;5;')
+					append_u64_buf(mut out, u64(c.bg))
+					out << `m`
+					cur_fg = c.fg
+					cur_bg = c.bg
+					style_active = true
+				} else if c.fg != cur_fg && c.bg != cur_bg {
+					append_str_buf(mut out, '\x1b[38;5;')
+					append_u64_buf(mut out, u64(c.fg))
+					append_str_buf(mut out, ';48;5;')
+					append_u64_buf(mut out, u64(c.bg))
+					out << `m`
+					cur_fg = c.fg
+					cur_bg = c.bg
+				} else if c.fg != cur_fg {
+					append_str_buf(mut out, '\x1b[38;5;')
+					append_u64_buf(mut out, u64(c.fg))
+					out << `m`
+					cur_fg = c.fg
+				} else if c.bg != cur_bg {
+					append_str_buf(mut out, '\x1b[48;5;')
+					append_u64_buf(mut out, u64(c.bg))
+					out << `m`
+					cur_bg = c.bg
+				}
+				if out.len > s.cfg.max_frame_bytes {
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
+				}
 				if s.back_clusters[idx].len > 0 {
+					if s.back_clusters[idx].len > s.cfg.max_frame_bytes - out.len {
+						return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
+					}
 					append_str_buf(mut out, s.back_clusters[idx])
+					cursor_valid = false
 				} else {
 					append_utf8_cp(mut out, c.rune_val)
+					if cur_ascii_safe && x + 1 < safe_width {
+						cur_x = x + 1
+						cursor_valid = true
+					} else {
+						cursor_valid = false
+					}
 				}
-				append_str_buf(mut out, '\x1b[0m')
 			} else {
 				append_u64_buf(mut out, u64(y))
 				out << `,`
 				append_u64_buf(mut out, u64(x))
 				out << `:`
+				if out.len > s.cfg.max_frame_bytes {
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
+				}
 				if s.back_clusters[idx].len > 0 {
+					if s.back_clusters[idx].len > s.cfg.max_frame_bytes - out.len {
+						return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
+					}
 					append_str_buf(mut out, s.back_clusters[idx])
 				} else {
 					append_utf8_cp(mut out, c.rune_val)
 				}
 				out << `\n`
 			}
+			if out.len > s.cfg.max_frame_bytes {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
+			}
 		}
 	}
-	if out.len > s.cfg.max_frame_bytes {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
+	if use_color && style_active {
+		if 4 > s.cfg.max_frame_bytes - out.len {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
+		}
+		append_str_buf(mut out, '\x1b[0m')
 	}
 	if dst.len < out.len {
 		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for screen diff')
