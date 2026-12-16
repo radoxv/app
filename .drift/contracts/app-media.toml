@@ -137,7 +137,7 @@ then.int_output = 160308
 then.int_secondary = 160310
 
 [approval]
-behavior_ref = "dr2b:da8dff5c4ed5"
+behavior_ref = "dr2b:8c056c5cb25e"
 assurance_ref = "dr2a:2e8303baa7e0"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T16:31:46Z
+at = 2026-12-16T15:06:38Z
