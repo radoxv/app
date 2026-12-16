@@ -121,11 +121,11 @@ composition, health probes, terminal rendering, and media/plugin flows
 | [App](docs/modules/app.md) | `import app` | Composition root `App`, `ServiceRef` lifecycle, liveness/readiness probes |
 | [UI](docs/modules/ui.md) | `import app.ui` | Pure-reducer UI tree, deterministic layout, WCAG label checks, `WindowAdapterRef` |
 | [Terminal](docs/modules/terminal.md) | `import app.terminal` | CLI parsing, stdout/stderr split, `NO_COLOR`, Unicode-width tables, ANSI-RLE diff-rendered screen |
-| [Media](docs/modules/media.md) | `import app.media` | Stride/PTS-checked frames, windowed-sinc audio resampler, license-gated codec adapters |
-| [ECS](docs/modules/ecs.md) | `import app.ecs` | Generational SoA archetype `World`, mutation-invalidated `QueryCursor`, stage scheduler |
+| [Media](docs/modules/media.md) | `import app.media` | Stride/PTS-checked frames, polyphase windowed-sinc audio resampler, license-gated codec adapters |
+| [ECS](docs/modules/ecs.md) | `import app.ecs` | Generational SoA archetype `World`, mutation-invalidated `QueryCursor`/`CachedQuery`, stage scheduler |
 | [Documents](docs/modules/documents.md) | `import app.documents` | Bounded text/Markdown/JSON page ingestion, grapheme/token chunking, Myers $O(ND)$ diffing |
 | [Plugins](docs/modules/plugins.md) | `import app.plugins` | SemVer/ABI/SHA-256 plugin host with capability checks and mandatory sandbox isolation |
-| [Raster](docs/modules/raster.md) | `import app.raster` | Pure-V RGBA8 software SDF rasterizer, disjoint multi-rect damage, `SoftwareWindowAdapter` |
+| [Raster](docs/modules/raster.md) | `import app.raster` | Pure-V RGBA8 software SDF rasterizer, disjoint multi-rect & tile-bitmap damage, `SoftwareWindowAdapter` |
 
 ## Scope & Limits
 
@@ -142,7 +142,7 @@ composition, health probes, terminal rendering, and media/plugin flows
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (8 contracts / 101
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (8 contracts / 110
 cases).
 
 ```sh

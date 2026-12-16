@@ -36,10 +36,11 @@ is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `app` | `App`, `ServiceHealth`, `HealthReport` |
 | `app.ui` | `View`, `LayoutResult`, `RenderList`, `FocusManager`, `Window` |
 | `app.terminal` | `Cli`, `ParsedArgs`, `CliStreams`, `RunOutcome`, `Table`, `Screen`, `Progress` |
-| `app.media` | `Frame`, `AudioBuffer`, `Decoder`, `Encoder`, `RawFrameCodec`, `FramePipe` |
-| `app.ecs` | `World`, `QueryCursor`, `Schedule`, `SchedulePlan` |
+| `app.media` | `Frame`, `AudioBuffer`, `Resampler`, `Decoder`, `Encoder`, `RawFrameCodec`, `FramePipe` |
+| `app.ecs` | `World`, `QueryCursor`, `CachedQuery`, `Schedule`, `SchedulePlan` |
 | `app.documents` | `Document`, `DocumentBuilder`, `ChunkList`, `Chunker`, `DiffScript`, `DiffSequence` |
 | `app.plugins` | `Manifest`, `Host`, `CallResult`, `UnloadReport` |
+| `app.raster` | `Surface`, `SoftwareRasterizer`, `SoftwareWindowAdapter`, `DamageTracker`, `TileDamageTracker` |
 
 ### Pure Value Types (0 Heap Allocations)
 
@@ -103,7 +104,11 @@ is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
   call `close()`, join ALL concurrent senders AND receivers, then call
   `destroy()`.
 - `ui.View`, `terminal.*`, `media.{Frame,AudioBuffer,Decoder,Encoder}`,
-  `ecs.{World,QueryCursor,Schedule}`, and `documents.{Document,Chunker}` are
-  single-owner / externally synchronized.
+  `ecs.{World,QueryCursor,CachedQuery,Schedule}`, `documents.{Document,Chunker}`,
+  and `raster.{Surface,SoftwareRasterizer,DamageTracker,TileDamageTracker}` are
+  single-owner / externally synchronized. Concurrent read-only queries over an
+  immutable `&ecs.World` via independent `CachedQuery` handles and concurrent
+  stateless resampling over a shared immutable `&media.Resampler` are
+  data-race-free (verified under `make tsan`).
 - Zero hidden background threads and zero global mutable state exist anywhere
   in `radoxv/app`.

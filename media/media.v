@@ -524,45 +524,118 @@ fn scale_pts_ratio(pts i64, num_in u32, den_in u32) !i64 {
 	return i64(res)
 }
 
+// resample_f32_into performs deterministic stateless windowed-sinc polyphase FIR resampling
+// of a pcm_f32 AudioBuffer directly into caller-owned dst. Error-atomic on invalid config,
+// format mismatch, NaN/Inf under .reject, or undersized dst.
+pub fn (a &AudioBuffer) resample_f32_into(cfg ResampleConfig, mut dst []f32) !int {
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized audio buffer')
+	}
+	if a.spec.format != .pcm_f32 {
+		return errors.new_literal(err_invalid_format, .invalid_input, 'audio buffer format is not pcm_f32')
+	}
+	cfg.validate()!
+	check_out := scan_f32_finite_and_bound(a.f32_data, cfg.nan_policy == .reject)!
+	in_frames := a.frame_count()
+	g := gcd_u64(u64(a.spec.sample_rate), u64(cfg.target_rate))
+	up := u64(cfg.target_rate) / g
+	down := u64(a.spec.sample_rate) / g
+	out_frames_u64 := ceil_mul_div_u64(u64(in_frames), up, down)!
+	if out_frames_u64 > u64(max_i32) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resampled frame count exceeds i32')
+	}
+	ch := int(a.spec.channels)
+	out_samples_u64 := memory.checked_mul_u64(out_frames_u64, u64(ch)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .limit_exceeded, 'resample sample count overflow')
+	}
+	out_samples := check_output_sample_bounds(out_samples_u64, cfg.max_output_samples,
+		u64(sizeof(f32)))!
+	if dst.len < out_samples {
+		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for resampled audio')
+	}
+	if out_samples == 0 {
+		return 0
+	}
+	if slices_overlap_bytes(a.f32_data.data, u64(a.f32_data.len) * u64(sizeof(f32)), dst.data,
+		u64(out_samples) * u64(sizeof(f32)))
+	{
+		return errors.new_literal(err_invalid_input, .invalid_input, 'source and destination audio slices must not overlap')
+	}
+	resample_f32_slice_stateless(a.spec.sample_rate, ch, cfg, a.f32_data, in_frames,
+		int(out_frames_u64), check_out, mut dst)!
+	return out_samples
+}
+
+// resample_i16_into performs deterministic stateless windowed-sinc polyphase FIR resampling
+// of a pcm_i16 AudioBuffer directly into caller-owned dst. Error-atomic on invalid config,
+// format mismatch, or undersized dst.
+pub fn (a &AudioBuffer) resample_i16_into(cfg ResampleConfig, mut dst []i16) !int {
+	if !a.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized audio buffer')
+	}
+	if a.spec.format != .pcm_i16 {
+		return errors.new_literal(err_invalid_format, .invalid_input, 'audio buffer format is not pcm_i16')
+	}
+	cfg.validate()!
+	in_frames := a.frame_count()
+	g := gcd_u64(u64(a.spec.sample_rate), u64(cfg.target_rate))
+	up := u64(cfg.target_rate) / g
+	down := u64(a.spec.sample_rate) / g
+	out_frames_u64 := ceil_mul_div_u64(u64(in_frames), up, down)!
+	if out_frames_u64 > u64(max_i32) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resampled frame count exceeds i32')
+	}
+	ch := int(a.spec.channels)
+	out_samples_u64 := memory.checked_mul_u64(out_frames_u64, u64(ch)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .limit_exceeded, 'resample sample count overflow')
+	}
+	out_samples := check_output_sample_bounds(out_samples_u64, cfg.max_output_samples,
+		u64(sizeof(i16)))!
+	if dst.len < out_samples {
+		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for resampled audio')
+	}
+	if out_samples == 0 {
+		return 0
+	}
+	if slices_overlap_bytes(a.i16_data.data, u64(a.i16_data.len) * u64(sizeof(i16)), dst.data,
+		u64(out_samples) * u64(sizeof(i16)))
+	{
+		return errors.new_literal(err_invalid_input, .invalid_input, 'source and destination audio slices must not overlap')
+	}
+	resample_i16_slice_stateless(a.spec.sample_rate, ch, cfg, a.i16_data, in_frames,
+		int(out_frames_u64), mut dst)!
+	return out_samples
+}
+
 // resample performs deterministic windowed-sinc polyphase FIR resampling into a newly owned AudioBuffer.
 pub fn (a &AudioBuffer) resample(cfg ResampleConfig) !AudioBuffer {
 	if !a.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized audio buffer')
 	}
 	cfg.validate()!
-	if a.spec.format == .pcm_f32 && cfg.nan_policy == .reject {
-		for s in a.f32_data {
-			if math.is_nan(f64(s)) || math.is_inf(f64(s), 0) {
-				return errors.new_literal(err_non_finite, .invalid_input, 'non-finite audio sample')
-			}
-		}
+	mut check_out := false
+	if a.spec.format == .pcm_f32 {
+		check_out = scan_f32_finite_and_bound(a.f32_data, cfg.nan_policy == .reject)!
 	}
 	in_frames := a.frame_count()
-	out_frames_u64 := if in_frames == 0 {
-		u64(0)
-	} else {
-		prod := memory.checked_mul_u64(u64(in_frames), u64(cfg.target_rate)) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_overflow, .limit_exceeded, 'resample frame count overflow')
-		}
-		num := memory.checked_add_u64(prod, u64(a.spec.sample_rate) - 1) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_overflow, .limit_exceeded, 'resample frame count overflow')
-		}
-		num / u64(a.spec.sample_rate)
-	}
+	g := gcd_u64(u64(a.spec.sample_rate), u64(cfg.target_rate))
+	up := u64(cfg.target_rate) / g
+	down := u64(a.spec.sample_rate) / g
+	out_frames_u64 := ceil_mul_div_u64(u64(in_frames), up, down)!
 	if out_frames_u64 > u64(max_i32) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resampled frame count exceeds i32')
 	}
 	out_frames := int(out_frames_u64)
-	out_samples_u64 := memory.checked_mul_u64(out_frames_u64, u64(a.spec.channels)) or {
+	ch := int(a.spec.channels)
+	out_samples_u64 := memory.checked_mul_u64(out_frames_u64, u64(ch)) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .limit_exceeded, 'resample sample count overflow')
 	}
-	if out_samples_u64 > cfg.max_output_samples || out_samples_u64 > u64(max_i32) {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resampled sample count exceeds max_output_samples')
-	}
-	out_samples := int(out_samples_u64)
+	elem_sz := if a.spec.format == .pcm_f32 { u64(sizeof(f32)) } else { u64(sizeof(i16)) }
+	out_samples := check_output_sample_bounds(out_samples_u64, cfg.max_output_samples,
+		elem_sz)!
 	out_pts := scale_pts_ratio(a.pts_samples, cfg.target_rate, a.spec.sample_rate)!
 	out_spec := AudioSpec{
 		sample_rate: cfg.target_rate
@@ -577,65 +650,17 @@ pub fn (a &AudioBuffer) resample(cfg ResampleConfig) !AudioBuffer {
 			initialized: true
 		}
 	}
-	ch := int(a.spec.channels)
-	scale := f64(a.spec.sample_rate) / f64(cfg.target_rate)
-	fc := cfg.cutoff_ratio * (if cfg.target_rate < a.spec.sample_rate {
-		f64(cfg.target_rate) / f64(a.spec.sample_rate)
-	} else {
-		1.0
-	})
-	half := cfg.taps / 2
-	mut acc := []f64{len: ch, cap: ch}
-	defer {
-		unsafe { acc.free() }
-	}
 	if a.spec.format == .pcm_f32 {
 		mut out_f32 := []f32{len: out_samples, cap: out_samples}
-		for o := 0; o < out_frames; o++ {
-			for c := 0; c < ch; c++ {
-				acc[c] = 0.0
-			}
-			src_pos := f64(o) * scale
-			center := int(math.floor(src_pos))
-			mut weight_sum := 0.0
-			for k := center - half + 1; k <= center + half; k++ {
-				d := f64(k) - src_pos
-				if math.abs(d) >= f64(half) {
-					continue
-				}
-				w := 0.5 * (1.0 + math.cos(math.pi * d / f64(half)))
-				s := if math.abs(d) < 1e-12 {
-					1.0
-				} else {
-					math.sin(math.pi * fc * d) / (math.pi * fc * d)
-				}
-				weight := w * s
-				weight_sum += weight
-				idx := if k < 0 {
-					0
-				} else if k >= in_frames {
-					in_frames - 1
-				} else {
-					k
-				}
-				base := idx * ch
-				for c := 0; c < ch; c++ {
-					acc[c] += f64(a.f32_data[base + c]) * weight
-				}
-			}
-			out_base := o * ch
-			if weight_sum != 0.0 {
-				for c := 0; c < ch; c++ {
-					v := f32(acc[c] / weight_sum)
-					if cfg.nan_policy == .reject
-						&& (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
-						unsafe { out_f32.free() }
-						return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
-					}
-					out_f32[out_base + c] = v
-				}
+		mut ok := false
+		defer {
+			if !ok {
+				unsafe { out_f32.free() }
 			}
 		}
+		resample_f32_slice_stateless(a.spec.sample_rate, ch, cfg, a.f32_data, in_frames,
+			out_frames, check_out, mut out_f32)!
+		ok = true
 		return AudioBuffer{
 			spec:        out_spec
 			pts_samples: out_pts
@@ -644,52 +669,15 @@ pub fn (a &AudioBuffer) resample(cfg ResampleConfig) !AudioBuffer {
 		}
 	}
 	mut out_i16 := []i16{len: out_samples, cap: out_samples}
-	for o := 0; o < out_frames; o++ {
-		for c := 0; c < ch; c++ {
-			acc[c] = 0.0
-		}
-		src_pos := f64(o) * scale
-		center := int(math.floor(src_pos))
-		mut weight_sum := 0.0
-		for k := center - half + 1; k <= center + half; k++ {
-			d := f64(k) - src_pos
-			if math.abs(d) >= f64(half) {
-				continue
-			}
-			w := 0.5 * (1.0 + math.cos(math.pi * d / f64(half)))
-			s := if math.abs(d) < 1e-12 {
-				1.0
-			} else {
-				math.sin(math.pi * fc * d) / (math.pi * fc * d)
-			}
-			weight := w * s
-			weight_sum += weight
-			idx := if k < 0 {
-				0
-			} else if k >= in_frames {
-				in_frames - 1
-			} else {
-				k
-			}
-			base := idx * ch
-			for c := 0; c < ch; c++ {
-				acc[c] += f64(a.i16_data[base + c]) * weight
-			}
-		}
-		out_base := o * ch
-		if weight_sum != 0.0 {
-			for c := 0; c < ch; c++ {
-				val := math.round(acc[c] / weight_sum)
-				if val >= 32767.0 {
-					out_i16[out_base + c] = i16(32767)
-				} else if val <= -32768.0 {
-					out_i16[out_base + c] = i16(-32768)
-				} else {
-					out_i16[out_base + c] = i16(val)
-				}
-			}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { out_i16.free() }
 		}
 	}
+	resample_i16_slice_stateless(a.spec.sample_rate, ch, cfg, a.i16_data, in_frames,
+		out_frames, mut out_i16)!
+	ok = true
 	return AudioBuffer{
 		spec:        out_spec
 		pts_samples: out_pts

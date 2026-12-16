@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "app-ecs"
-intent = "Verify app.ecs: fail-closed WorldConfig and ComponentDesc validation, generational Entity handles rejecting stale and cross-world lookups, SoA archetype migration and component byte preservation, QueryCursor filtering with immediate invalidation on structural mutation, and cycle-checked conflict-aware deterministic Schedule compilation and execution."
+intent = "Verify app.ecs: fail-closed WorldConfig and ComponentDesc validation, generational Entity handles rejecting stale and cross-world lookups, SoA archetype migration and component byte preservation, QueryCursor and CachedQuery filtering with empty-archetype refill parity, cross-world rejection, and immediate invalidation on structural mutation, and cycle-checked conflict-aware deterministic Schedule compilation and execution."
 
 [use]
 profile = "app-api@1"
@@ -107,6 +107,32 @@ writes = []
 when.operation = "ecs_schedule_strict_conflict"
 then.ok = false
 then.error_code = "160409"
+then.category = "conflict"
+
+[cases.cached-query-matches-world-query-across-empty-refill-and-new-archetypes]
+at = ["unit"]
+writes = []
+when.operation = "ecs_cached_query_parity_and_refill"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 2
+
+[cases.cached-query-invalidated-immediately-on-structural-mutation]
+at = ["unit"]
+writes = []
+when.operation = "ecs_cached_query_invalidated"
+then.ok = false
+then.error_code = "160408"
+then.category = "conflict"
+
+[cases.cached-query-rejects-cross-world-access]
+at = ["unit"]
+writes = []
+when.operation = "ecs_cached_query_cross_world"
+then.ok = false
+then.error_code = "160407"
 then.category = "conflict"
 
 [approval]

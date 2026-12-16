@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "app-raster"
-intent = "Verify Layer-2 app.raster: fail-closed Surface allocation and atomic RGBA8 copy, bit-exact 9-slice SoftwareRasterizer SDF equivalence, nested clip stack intersection and overflow/underflow bounds, disjoint multi-rect damage rendering with atomic full-redraw fallback, SoftwareWindowAdapter bridging ui.WindowAdapterRef without adding a built-in UI backend, and zero-alloc multi-backbuffer DamageTracker bit-exactness, max_split_rects anti-explosion fallback, area-permille fallback, and separated commit_presented/invalidate."
+intent = "Verify Layer-2 app.raster: fail-closed Surface allocation and atomic RGBA8 copy, bit-exact 9-slice SoftwareRasterizer SDF equivalence, nested clip stack intersection and overflow/underflow bounds, disjoint multi-rect damage rendering with atomic full-redraw fallback, SoftwareWindowAdapter bridging ui.WindowAdapterRef without adding a built-in UI backend, zero-alloc multi-backbuffer DamageTracker bit-exactness, max_split_rects anti-explosion fallback, area-permille fallback, separated commit_presented/invalidate, and opt-in TileDamageTracker u64 tile-bitset planning with conservative superset coverage and atomic fallback."
 
 [use]
 profile = "app-api@1"
@@ -126,6 +126,34 @@ then.ok = false
 then.error_code = "160708"
 then.category = "invalid_input"
 then.int_output = 0
+
+[cases.tile-damage-config-unset-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "raster_tile_damage_invalid_config"
+then.ok = false
+then.error_code = "160701"
+then.category = "invalid_input"
+
+[cases.tile-damage-multi-backbuffer-disjoint-superset-and-bit-exact]
+at = ["unit"]
+writes = []
+when.operation = "raster_tile_damage_multi_backbuffer_bit_exact"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 4
+
+[cases.tile-damage-area-and-cap-fallback-preserves-dst]
+at = ["unit"]
+writes = []
+when.operation = "raster_tile_damage_fallback_atomic"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.status = "area_and_cap_fallback"
 
 [approval]
 behavior_ref = "dr2b:a34143575818"

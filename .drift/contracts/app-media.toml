@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "app-media"
-intent = "Verify app.media: fail-closed FrameSpec pixel format/stride/yuv420p even-dimension checks, error-atomic Frame.copy_into, windowed-sinc polyphase AudioBuffer.resample DC preservation and NaN rejection, CodecPolicy license allowlist gating, strictly monotonic Encoder PTS, explicit Decoder/Encoder flush before close, and leak-free FramePipe backpressure."
+intent = "Verify app.media: fail-closed FrameSpec pixel format/stride/yuv420p even-dimension checks, error-atomic Frame.copy_into, precomputed polyphase windowed-sinc AudioBuffer.resample and reusable/streaming Resampler with exact DC/f32/i16 parity, chunk continuity, NaN rejection, and atomic undersized-dst/post-flush errors, CodecPolicy license allowlist gating, strictly monotonic Encoder PTS, explicit Decoder/Encoder flush before close, and leak-free FramePipe backpressure."
 
 [use]
 profile = "app-api@1"
@@ -107,6 +107,34 @@ then.ok = true
 then.error_code = ""
 then.int_output = 20
 then.int_secondary = 30
+
+[cases.resampler-invalid-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "media_resampler_invalid_config"
+then.ok = false
+then.error_code = "160301"
+then.category = "invalid_input"
+
+[cases.resampler-streaming-chunk-continuity-and-exact-f32-i16-parity]
+at = ["unit"]
+writes = []
+when.operation = "media_resampler_streaming_parity"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.status = "exact_stream_parity"
+
+[cases.resampler-undersized-dst-and-post-flush-fail-atomically]
+at = ["unit"]
+writes = []
+when.operation = "media_resampler_atomic_errors"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 160308
+then.int_secondary = 160310
 
 [approval]
 behavior_ref = "dr2b:da8dff5c4ed5"

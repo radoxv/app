@@ -4,18 +4,18 @@ DRIFT schema `0.3` (`.drift/contracts/app-*.toml`, profile `app-api@1`) is the
 sole authoritative behavioural contract for `radoxv/app`. `README.md` and
 `docs/modules/*.md` explain the API and never override approved contracts.
 
-## Contract Inventory (8 Contracts / 101 Cases)
+## Contract Inventory (8 Contracts / 110 Cases)
 
 | Contract | Module | Scope | Cases |
 | --- | --- | --- | --- |
 | `.drift/contracts/app-core.toml` | `app` | `app.v` | 11 |
 | `.drift/contracts/app-ui.toml` | `app.ui` | `ui/*.v` | 18 |
 | `.drift/contracts/app-terminal.toml` | `app.terminal` | `terminal/*.v` | 12 |
-| `.drift/contracts/app-media.toml` | `app.media` | `media/*.v` | 11 |
-| `.drift/contracts/app-ecs.toml` | `app.ecs` | `ecs/*.v` | 11 |
+| `.drift/contracts/app-media.toml` | `app.media` | `media/*.v` | 14 |
+| `.drift/contracts/app-ecs.toml` | `app.ecs` | `ecs/*.v` | 14 |
 | `.drift/contracts/app-documents.toml` | `app.documents` | `documents/*.v` | 15 |
 | `.drift/contracts/app-plugins.toml` | `app.plugins` | `plugins/*.v` | 11 |
-| `.drift/contracts/app-raster.toml` | `app.raster` | `raster/*.v` | 12 |
+| `.drift/contracts/app-raster.toml` | `app.raster` | `raster/*.v` | 15 |
 
 ## Claim Limits
 
