@@ -4,6 +4,57 @@ All notable changes to `radoxv/app` are documented in this file.
 
 ## [Unreleased]
 
+## 0.4.0
+
+- Submodule `app.raster` (`160700..160799`):
+  - Preserve exact disjoint-rectangle `DamageTracker` unchanged and add opt-in
+    dirty tile bitmap damage planner (`raster/tile_damage.v`):
+    `TileDamagePolicy` (`.unset`, `.per_tile`, `.coalesce_strips`),
+    `TileDamageConfig` (fail-closed validation and checked grid/pool overflow
+    bounds), and `TileDamageTracker` (`new_tile_damage_tracker`,
+    `plan_damage_into`, `plan_rects_into`, `commit_presented`, `invalidate`,
+    `resize`, `destroy`).
+  - Uses row-aligned `u64` tile bitsets over a `tile_size x tile_size` grid
+    with exact horizontal/vertical strip coalescing, viewport clipping,
+    exact `dirty_area` accounting, multi-backbuffer history (1..4), atomic
+    `full_redraw` fallback preserving `dst`, zero steady-state allocations,
+    and bit-exact multi-backbuffer rendering oracle tests
+    (`raster/tile_damage_test.v`).
+- Submodule `app.ecs` (`160400..160499`):
+  - Add 256-bit 4-word `u64` shadow bitmask matching on SoA archetypes
+    (`ecs/ecs.v`) and caller-owned compatible archetype query cache
+    `CachedQuery` (`ecs/query_cache.v`: `new_cached_query`,
+    `World.prepare_query`, `refresh`, `open`, `begin`, `is_iter_valid`,
+    `next`, `destroy`).
+  - Incrementally scans only newly created archetypes without mutating `&World`
+    (safe for concurrent readers under TSan), tracks compatible archetypes
+    including empty ones so despawn/refill cycles preserve 100% parity without
+    relying on `archetype_count()`, enforces `structural_epoch` invalidation
+    (`err_query_invalidated`) and cross-world rejection (`err_store_mismatch`),
+    and keeps `QueryCursor` ownership completely independent.
+- Submodule `app.media` (`160300..160399`):
+  - Accelerate stateless `AudioBuffer.resample` and add caller-owned
+    destination `AudioBuffer.resample_f32_into` / `resample_i16_into` using
+    precomputed windowed-sinc polyphase FIR lookup tables (`media/resampler.v`),
+    using exact rational phase tables when `target_rate / gcd(in_rate, target_rate)`
+    fits the phase cap and DC-preserving 4-point cubic interpolated tables for
+    high-denominator coprime ratios (for zero-table-rebuild reuse across calls,
+    use `Resampler`).
+  - Add reusable & block-continuous streaming `Resampler` (`ResamplerConfig`,
+    `new_resampler`, `resample_buffer`, `resample_f32_into`,
+    `resample_i16_into`, `required_process_samples`, `required_flush_samples`,
+    `process_f32_into`, `process_i16_into`, `flush_f32_into`, `flush_i16_into`,
+    `output_pts_samples`, `reset`, `destroy`) with exact rational phase and FIR
+    history continuity across arbitrary chunk boundaries, verified against an
+    independent direct trigonometric oracle on both `.pcm_f32` and `.pcm_i16`.
+- DRIFT contracts & TSan CI coverage (8 contracts / 110 cases):
+  - Extend `.drift/contracts/app-raster.toml` (+3 additive cases: 15 total),
+    `.drift/contracts/app-ecs.toml` (+3 additive cases: 14 total), and
+    `.drift/contracts/app-media.toml` (+3 additive cases: 14 total) with
+    matching `-gc none` bridge proofs in `tools/drift/tests/`.
+  - Add `ecs/query_cache_test.v` and `media/resampler_test.v` to `make tsan`
+    for concurrent reader TSan verification.
+
 ## 0.3.0
 
 - Submodule `app.documents` (`160500..160599`):

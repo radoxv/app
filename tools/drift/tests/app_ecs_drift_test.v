@@ -422,6 +422,173 @@ fn run_ecs_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'ecs_cached_query_parity_and_refill' {
+			mut w := ecs.new_world(cfg)!
+			defer {
+				w.destroy()
+			}
+			c_a := w.register_component(ecs.ComponentDesc{
+				name:        'a'
+				size_bytes:  4
+				align_bytes: 4
+			})!
+			c_b := w.register_component(ecs.ComponentDesc{
+				name:        'b'
+				size_bytes:  4
+				align_bytes: 4
+			})!
+			c_c := w.register_component(ecs.ComponentDesc{
+				name:        'c'
+				size_bytes:  4
+				align_bytes: 4
+			})!
+			v := [u8(1), 2, 3, 4]
+			defer {
+				unsafe { v.free() }
+			}
+			e0 := w.spawn()!
+			w.set_component(e0, c_a, v)!
+			w.set_component(e0, c_b, v)!
+			arch_before := w.archetype_count()
+			with_arr := [c_a, c_b]
+			without_arr := [c_c]
+			defer {
+				unsafe {
+					(&array(&with_arr)).free()
+					(&array(&without_arr)).free()
+				}
+			}
+			spec := ecs.QuerySpec{
+				with_components:    with_arr
+				without_components: without_arr
+			}
+			mut cq := w.prepare_query(spec)!
+			defer {
+				cq.destroy()
+			}
+			// Despawn empties the archetype without changing archetype_count, then refill it.
+			w.despawn(e0)!
+			e1 := w.spawn()!
+			w.set_component(e1, c_a, v)!
+			w.set_component(e1, c_b, v)!
+			refill_same_arch_count := w.archetype_count() == arch_before
+			// Also add a brand-new matching archetype (a+b+d).
+			c_d := w.register_component(ecs.ComponentDesc{
+				name:        'd'
+				size_bytes:  4
+				align_bytes: 4
+			})!
+			e2 := w.spawn()!
+			w.set_component(e2, c_a, v)!
+			w.set_component(e2, c_b, v)!
+			w.set_component(e2, c_d, v)!
+
+			mut ref_ids := []u32{cap: 4}
+			mut iter_ids := []u32{cap: 4}
+			mut open_ids := []u32{cap: 4}
+			defer {
+				unsafe {
+					ref_ids.free()
+					iter_ids.free()
+					open_ids.free()
+				}
+			}
+			mut rq := w.query(spec)!
+			for {
+				ent, has := rq.next()!
+				if !has {
+					break
+				}
+				ref_ids << ent.index()
+			}
+			rq.destroy()
+			cq.begin(&w)!
+			for {
+				ent, has := cq.next(&w)!
+				if !has {
+					break
+				}
+				iter_ids << ent.index()
+			}
+			mut oq := cq.open(&w)!
+			for {
+				ent, has := oq.next()!
+				if !has {
+					break
+				}
+				open_ids << ent.index()
+			}
+			oq.destroy()
+			bool_out = refill_same_arch_count && iter_ids.len == ref_ids.len
+				&& iter_ids.len == 2 && iter_ids[0] == ref_ids[0] && iter_ids[1] == ref_ids[1]
+			bool_sec = open_ids.len == ref_ids.len && open_ids[0] == ref_ids[0]
+				&& open_ids[1] == ref_ids[1]
+			int_out = i64(iter_ids.len)
+		}
+		'ecs_cached_query_invalidated' {
+			mut w := ecs.new_world(cfg)!
+			defer {
+				w.destroy()
+			}
+			c_a := w.register_component(ecs.ComponentDesc{
+				name:        'a'
+				size_bytes:  4
+				align_bytes: 4
+			})!
+			with_arr := [c_a]
+			defer {
+				unsafe { (&array(&with_arr)).free() }
+			}
+			mut cq := w.prepare_query(ecs.QuerySpec{
+				with_components: with_arr
+			})!
+			defer {
+				cq.destroy()
+			}
+			cq.begin(&w)!
+			_ = w.spawn()!
+			if _, _ := cq.next(&w) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'ecs_cached_query_cross_world' {
+			mut w1 := ecs.new_world(cfg)!
+			defer {
+				w1.destroy()
+			}
+			mut w2 := ecs.new_world(cfg)!
+			defer {
+				w2.destroy()
+			}
+			c1 := w1.register_component(ecs.ComponentDesc{
+				name:        'c1'
+				size_bytes:  4
+				align_bytes: 4
+			})!
+			with_arr := [c1]
+			defer {
+				unsafe { (&array(&with_arr)).free() }
+			}
+			mut cq := w1.prepare_query(ecs.QuerySpec{
+				with_components: with_arr
+			})!
+			defer {
+				cq.destroy()
+			}
+			if _ := cq.begin(&w2) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -472,6 +639,9 @@ fn test_app_ecs_contract() ! {
 		'schedule-rejects-dependency-cycle',
 		'schedule-separates-write-conflicts-into-deterministic-stages',
 		'schedule-rejects-undeclared-conflict-under-strict-policy',
+		'cached-query-matches-world-query-across-empty-refill-and-new-archetypes',
+		'cached-query-invalidated-immediately-on-structural-mutation',
+		'cached-query-rejects-cross-world-access',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'app-ecs'

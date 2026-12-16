@@ -38,7 +38,11 @@ strictly monotonic encoder PTS, a pure-V deterministic `RawFrameCodec`, and a
 
 - Enums (`.unset` first): `PixelFormat`, `ColorSpace`, `SampleFormat`, `CodecLicenseClass`
 - Video/Image Frames: `TimeBase` (`validate() !`, `pts_to_ns(pts i64) !i64`), `FrameSpec` (`validate() !`, `expected_bytes() !u64`), `Frame` (`new_frame(spec, pts, duration, data) !Frame`, `is_valid`, `byte_len`, `data_view`, `copy_into(mut dst []u8) !int`, `clone`, `destroy`)
-- Audio & Resampling: `AudioSpec` (`validate() !`), `AudioBuffer` (`new_audio_f32`, `new_audio_i16`, `frame_count`, `sample_count`, `resample(cfg ResampleConfig) !AudioBuffer`, `clone`, `destroy`), `ResampleConfig` (`validate() !`)
+- Audio & Precomputed Polyphase Resampling (`media/media.v`, `media/resampler.v`):
+  - `AudioSpec` (`validate() !`), `ResampleConfig` (`validate() !`)
+  - `AudioBuffer` (`new_audio_f32`, `new_audio_i16`, `frame_count`, `sample_count`, `resample(cfg ResampleConfig) !AudioBuffer`, `resample_f32_into(cfg ResampleConfig, mut dst []f32) !int`, `resample_i16_into(cfg ResampleConfig, mut dst []i16) !int`, `clone`, `destroy`)
+  - `ResamplerConfig` (`validate() !`: explicit `in_spec`, `target_rate`, even `taps` 4..64, `cutoff_ratio`, `nan_policy`, `max_phases` 256..8192, `max_output_samples`)
+  - `Resampler` (`new_resampler`, `is_valid`, `config`, `is_exact_polyphase`, `phase_count`, `in_frames_seen`, `out_frames_emitted`, `is_flushed`, `output_pts_samples`, `resample_buffer`, `resample_f32_into`, `resample_i16_into`, `required_process_samples`, `required_flush_samples`, `process_f32_into`, `process_i16_into`, `flush_f32_into`, `flush_i16_into`, `reset`, `destroy`)
 - Codec Lifecycle & Adapters:
   - `CodecPolicy` (`validate() !`: explicit `allowed_licenses`, `require_explicit_flush`, `max_frame_bytes`)
   - `DecoderAdapterRef` (`validate() !`), `Decoder` (`open_decoder`, `next(mut ctx) !(Frame, bool)`, `flush(mut ctx) !int`, `close() !`, `is_flushed`, `has_builtin_ffmpeg() bool` always `false`, `destroy`)
@@ -58,3 +62,8 @@ strictly monotonic encoder PTS, a pure-V deterministic `RawFrameCodec`, and a
   concurrent senders AND receivers, and only then call `destroy()`.
 - YUV420p requires even `width` and `height` and computes checked luma + chroma
   plane bytes (`stride * height + ((stride + 1)/2) * (height/2) * 2`).
+- `Resampler` stateless methods (`&Resampler`: `resample_buffer`,
+  `resample_f32_into`, `resample_i16_into`) are read-only and safe for
+  concurrent callers sharing an immutable `&Resampler` (verified under TSan);
+  streaming methods (`mut Resampler`: `process_*_into`, `flush_*_into`, `reset`)
+  are single-owner / externally synchronized.

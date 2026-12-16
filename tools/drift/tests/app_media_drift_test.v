@@ -447,6 +447,227 @@ fn run_media_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			int_out = r1.pts
 			int_sec = r2.pts
 		}
+		'media_resampler_invalid_config' {
+			if mut r := media.new_resampler(media.ResamplerConfig{
+				in_spec:            media.AudioSpec{
+					sample_rate: 44100
+					channels:    2
+					format:      .pcm_f32
+					max_samples: 4096
+				}
+				target_rate:        48000
+				taps:               16
+				cutoff_ratio:       0.9
+				nan_policy:         .reject
+				max_phases:         64
+				max_output_samples: 8192
+			}) {
+				r.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'media_resampler_streaming_parity' {
+			in_frames := 320
+			ch := 2
+			mut src_f := []f32{len: in_frames * ch, cap: in_frames * ch}
+			mut src_i := []i16{len: in_frames * ch, cap: in_frames * ch}
+			defer {
+				unsafe {
+					src_f.free()
+					src_i.free()
+				}
+			}
+			for f := 0; f < in_frames; f++ {
+				v0 := 0.6 * math.sin(2.0 * math.pi * 440.0 * f64(f) / 44100.0)
+				v1 := 0.5 * math.cos(2.0 * math.pi * 880.0 * f64(f) / 44100.0)
+				src_f[f * 2] = f32(v0)
+				src_f[f * 2 + 1] = f32(v1)
+				src_i[f * 2] = i16(math.round(v0 * 28000.0))
+				src_i[f * 2 + 1] = i16(math.round(v1 * 28000.0))
+			}
+			spec_f := media.AudioSpec{
+				sample_rate: 44100
+				channels:    u16(ch)
+				format:      .pcm_f32
+				max_samples: u64(src_f.len)
+			}
+			spec_i := media.AudioSpec{
+				sample_rate: 44100
+				channels:    u16(ch)
+				format:      .pcm_i16
+				max_samples: u64(src_i.len)
+			}
+			mut ab_f := media.new_audio_f32(spec_f, 0, src_f)!
+			defer {
+				ab_f.destroy()
+			}
+			mut ab_i := media.new_audio_i16(spec_i, 0, src_i)!
+			defer {
+				ab_i.destroy()
+			}
+			mut rf := media.new_resampler(media.ResamplerConfig{
+				in_spec:            spec_f
+				target_rate:        48000
+				taps:               16
+				cutoff_ratio:       0.9
+				nan_policy:         .reject
+				max_phases:         512
+				max_output_samples: 8192
+			})!
+			defer {
+				rf.destroy()
+			}
+			mut ri := media.new_resampler(media.ResamplerConfig{
+				in_spec:            spec_i
+				target_rate:        48000
+				taps:               16
+				cutoff_ratio:       0.9
+				nan_policy:         .reject
+				max_phases:         512
+				max_output_samples: 8192
+			})!
+			defer {
+				ri.destroy()
+			}
+			mut ref_f := ab_f.resample(media.ResampleConfig{
+				target_rate:        48000
+				taps:               16
+				cutoff_ratio:       0.9
+				nan_policy:         .reject
+				max_output_samples: 8192
+			})!
+			defer {
+				ref_f.destroy()
+			}
+			mut ref_i := ab_i.resample(media.ResampleConfig{
+				target_rate:        48000
+				taps:               16
+				cutoff_ratio:       0.9
+				nan_policy:         .reject
+				max_output_samples: 8192
+			})!
+			defer {
+				ref_i.destroy()
+			}
+			mut st_f := []f32{len: 2048, cap: 2048}
+			mut st_i := []i16{len: 2048, cap: 2048}
+			mut tmp_f := []f32{len: 2048, cap: 2048}
+			mut tmp_i := []i16{len: 2048, cap: 2048}
+			defer {
+				unsafe {
+					st_f.free()
+					st_i.free()
+					tmp_f.free()
+					tmp_i.free()
+				}
+			}
+			splits := [0, 37, 150, 320]!
+			mut pos_f := 0
+			mut pos_i := 0
+			for si := 0; si < 3; si++ {
+				a0 := splits[si] * ch
+				a1 := splits[si + 1] * ch
+				nf := rf.process_f32_into(src_f[a0..a1], mut tmp_f)!
+				ni := ri.process_i16_into(src_i[a0..a1], mut tmp_i)!
+				for k := 0; k < nf; k++ {
+					st_f[pos_f + k] = tmp_f[k]
+				}
+				for k := 0; k < ni; k++ {
+					st_i[pos_i + k] = tmp_i[k]
+				}
+				pos_f += nf
+				pos_i += ni
+			}
+			nf_end := rf.flush_f32_into(mut tmp_f)!
+			ni_end := ri.flush_i16_into(mut tmp_i)!
+			for k := 0; k < nf_end; k++ {
+				st_f[pos_f + k] = tmp_f[k]
+			}
+			for k := 0; k < ni_end; k++ {
+				st_i[pos_i + k] = tmp_i[k]
+			}
+			pos_f += nf_end
+			pos_i += ni_end
+
+			rv_f := ref_f.f32_view()
+			rv_i := ref_i.i16_view()
+			mut f_ok := pos_f == rv_f.len && rf.is_exact_polyphase()
+			if f_ok {
+				for k := 0; k < pos_f; k++ {
+					if math.abs(f64(st_f[k]) - f64(rv_f[k])) > 1e-6 {
+						f_ok = false
+						break
+					}
+				}
+			}
+			mut i_ok := pos_i == rv_i.len
+			if i_ok {
+				for k := 0; k < pos_i; k++ {
+					if st_i[k] != rv_i[k] {
+						i_ok = false
+						break
+					}
+				}
+			}
+			bool_out = f_ok
+			bool_sec = i_ok
+			status = 'exact_stream_parity'
+		}
+		'media_resampler_atomic_errors' {
+			spec := media.AudioSpec{
+				sample_rate: 44100
+				channels:    2
+				format:      .pcm_f32
+				max_samples: 4096
+			}
+			mut r := media.new_resampler(media.ResamplerConfig{
+				in_spec:            spec
+				target_rate:        48000
+				taps:               16
+				cutoff_ratio:       0.9
+				nan_policy:         .reject
+				max_phases:         512
+				max_output_samples: 8192
+			})!
+			defer {
+				r.destroy()
+			}
+			mut src := []f32{len: 200, cap: 200, init: f32(0.5)}
+			mut tiny := []f32{len: 4, cap: 4, init: f32(3.25)}
+			mut full := []f32{len: 1024, cap: 1024}
+			defer {
+				unsafe {
+					src.free()
+					tiny.free()
+					full.free()
+				}
+			}
+			mut c1 := 0
+			if _ := r.process_f32_into(src, mut tiny) {
+				c1 = 0
+			} else {
+				c1 = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			untouched := tiny[0] == f32(3.25) && r.in_frames_seen() == 0
+			_ = r.process_f32_into(src, mut full)!
+			_ = r.flush_f32_into(mut full)!
+			mut c2 := 0
+			if _ := r.process_f32_into(src, mut full) {
+				c2 = 0
+			} else {
+				c2 = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			bool_out = untouched
+			int_out = i64(c1)
+			int_sec = i64(c2)
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -497,6 +718,9 @@ fn test_app_media_contract() ! {
 		'close-before-explicit-flush-rejected-then-succeeds-after-flush',
 		'raw-codec-roundtrip-preserves-frame-bytes-and-pts',
 		'frame-pipe-drop-oldest-evicts-cleanly-and-delivers-newest',
+		'resampler-invalid-config-fails-closed',
+		'resampler-streaming-chunk-continuity-and-exact-f32-i16-parity',
+		'resampler-undersized-dst-and-post-flush-fail-atomically',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'app-media'

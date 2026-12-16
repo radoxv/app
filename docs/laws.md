@@ -58,10 +58,17 @@ reference oracles that never share production predicates.
   `frame.byte_len() == expected_plane_bytes(spec)` computed by an independent
   widened `u64` formula, and `Frame.copy_into` leaves `dst` untouched if
   `dst.len < frame.byte_len()`.
-- **Resampling DC Preservation & Length Law:** resampling a constant-amplitude
-  (DC) `AudioBuffer` from `r_in` to `r_out` preserves output frame count
-  `ceil(n * r_out / r_in)` and matches the DC constant within tolerance on all
-  interior samples; any `NaN`/`Inf` input fails closed under `.reject`.
+- **Resampling DC Preservation, Polyphase Parity & Streaming Continuity Law:**
+  resampling a constant-amplitude (DC) `AudioBuffer` from `r_in` to `r_out`
+  preserves output frame count `ceil(n * r_out / r_in)` and matches the DC
+  constant within tolerance on all samples; precomputed polyphase tables match
+  an independent direct trigonometric windowed-sinc oracle within `<= 1e-6` on
+  `.pcm_f32` (machine precision on exact rational ratios) and `<= 1` LSB (`0`
+  on exact rational ratios) on `.pcm_i16`; streaming `Resampler` produces
+  bit-identical output across arbitrary chunk splits
+  (`process(X_1)||...||process(X_k)||flush() == process(X)||flush()`) with
+  monotonic `output_pts_samples`; any `NaN`/`Inf` input fails closed under
+  `.reject`.
 - **Monotonic PTS & Explicit Flush Law:** `Encoder.write` accepts any strictly
   increasing PTS sequence and rejects `pts <= last_pts` atomically; `close()`
   before `flush()` fails with `err_not_flushed` when `require_explicit_flush`
@@ -79,10 +86,13 @@ reference oracles that never share production predicates.
   never resolves to a newly spawned entity occupying the same slot index; an
   `Entity` or `ComponentId` from World A always fails on World B with
   `err_store_mismatch`.
-- **Query Invalidation & Exact Archetype Match:** `QueryCursor` returns the
-  exact set of entities whose component mask contains all `with_components` and
-  none of `without_components`; any structural world mutation invalidates the
-  cursor immediately with `err_query_invalidated`.
+- **Query Invalidation & Exact Archetype Match (Direct & Cached):**
+  `QueryCursor` and `CachedQuery` (`begin`/`next` and `open`) return the exact
+  identical entity sequence and order for entities whose component mask
+  contains all `with_components` and none of `without_components`, including
+  across empty-to-non-empty archetype refills without `archetype_count()`
+  changes; any structural world mutation invalidates active queries immediately
+  with `err_query_invalidated`.
 - **Schedule Acyclicity & Conflict Separation:** every compiled `SchedulePlan`
   obeys every `after` edge (`stage(pred) < stage(succ)`), places no two
   write-conflicting systems in the same stage, and rejects cyclic graphs with
@@ -126,3 +136,14 @@ reference oracles that never share production predicates.
   denial); once `Host.unload` passes pre-checks, `orphan_callbacks == 0`, the
   capability token is permanently revoked, and every subsequent `call` fails
   with `err_plugin_unloaded`.
+
+## 8. `app.raster`
+
+- **Disjoint Multi-Rect & Tile-Bitmap Conservative Superset Law:** for any
+  multi-backbuffer sequence (`buffer_age` in `1..history_depth`), both exact
+  `DamageTracker` and opt-in `TileDamageTracker` emit strictly pairwise-disjoint,
+  viewport-clipped rectangles whose union conservatively covers every dirty
+  pixel in $\bigcup_{j=0}^{\text{age}-1} D_{t-j}$, with exact `dirty_area`
+  conservation (`sum(rect_area) == summary.dirty_area`), untouched `dst` on
+  `full_redraw` fallback or undersized-destination error, and bit-exact
+  framebuffer equality against unconditional full redraws.

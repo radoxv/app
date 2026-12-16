@@ -131,11 +131,19 @@ pub:
 	wrap_policy    slots.WrapPolicy
 }
 
-// validate enforces positive ceilings (max_components <= 256) and non-unset WrapPolicy.
+// validate enforces positive ceilings (max_components <= 256), representable archetype storage bytes,
+// and non-unset WrapPolicy.
 pub fn (c WorldConfig) validate() ! {
 	if c.max_entities <= 0 || c.max_components <= 0 || c.max_components > 256
 		|| c.max_archetypes <= 0 || c.wrap_policy == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid ecs world config')
+	}
+	arch_bytes := memory.checked_mul_u64(u64(c.max_archetypes), u64(sizeof(Archetype))) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'world archetype capacity byte overflow')
+	}
+	if arch_bytes > u64(max_int) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'world archetype capacity exceeds addressable memory')
 	}
 }
 
@@ -159,11 +167,57 @@ mut:
 	data []u8
 }
 
+struct Mask256 {
+mut:
+	w0 u64
+	w1 u64
+	w2 u64
+	w3 u64
+}
+
+fn (mut m Mask256) set(bit int) {
+	if bit < 0 || bit >= 256 {
+		return
+	}
+	b := u64(1) << u64(bit & 63)
+	match bit >> 6 {
+		0 { m.w0 |= b }
+		1 { m.w1 |= b }
+		2 { m.w2 |= b }
+		else { m.w3 |= b }
+	}
+}
+
+fn (mut m Mask256) clear(bit int) {
+	if bit < 0 || bit >= 256 {
+		return
+	}
+	b := ~(u64(1) << u64(bit & 63))
+	match bit >> 6 {
+		0 { m.w0 &= b }
+		1 { m.w1 &= b }
+		2 { m.w2 &= b }
+		else { m.w3 &= b }
+	}
+}
+
+fn (m Mask256) equals(o Mask256) bool {
+	return m.w0 == o.w0 && m.w1 == o.w1 && m.w2 == o.w2 && m.w3 == o.w3
+}
+
+fn (m Mask256) matches(with_m Mask256, without_m Mask256) bool {
+	return (m.w0 & with_m.w0) == with_m.w0 && (m.w1 & with_m.w1) == with_m.w1
+		&& (m.w2 & with_m.w2) == with_m.w2 && (m.w3 & with_m.w3) == with_m.w3
+		&& (m.w0 & without_m.w0) == 0 && (m.w1 & without_m.w1) == 0
+		&& (m.w2 & without_m.w2) == 0 && (m.w3 & without_m.w3) == 0
+}
+
 struct Archetype {
 mut:
-	mask     bitset.BitSet
-	entities []Entity
-	columns  []SoaColumn
+	mask      bitset.BitSet
+	fast_mask Mask256
+	entities  []Entity
+	columns   []SoaColumn
 }
 
 // World owns generational entities, component registry, and SoA archetype tables.
@@ -172,6 +226,7 @@ pub struct World {
 mut:
 	cfg         WorldConfig
 	records     slots.SlotMap[EntityLoc]
+	world_uid   u64
 	components  []RegisteredComp
 	archetypes  []Archetype
 	epoch       u64
@@ -220,6 +275,7 @@ pub fn new_world(cfg WorldConfig) !World {
 	return World{
 		cfg:         cfg
 		records:     records
+		world_uid:   records.store_id()
 		components:  components
 		archetypes:  archetypes
 		epoch:       0
@@ -314,23 +370,15 @@ fn (mut w World) swap_remove_from_archetype(arch_idx int, row_idx int) ! {
 	}
 }
 
-fn (w &World) arch_matches_delta(cand_idx int, src_idx int, toggle_comp int, add bool) !bool {
-	for b := 0; b < w.components.len; b++ {
-		want := if b == toggle_comp {
-			add
-		} else {
-			w.archetypes[src_idx].mask.test(b)!
-		}
-		if w.archetypes[cand_idx].mask.test(b)! != want {
-			return false
-		}
-	}
-	return true
-}
-
 fn (w &World) find_archetype_delta(src_idx int, toggle_comp int, add bool) !int {
+	mut want := w.archetypes[src_idx].fast_mask
+	if add {
+		want.set(toggle_comp)
+	} else {
+		want.clear(toggle_comp)
+	}
 	for i := 0; i < w.archetypes.len; i++ {
-		if w.arch_matches_delta(i, src_idx, toggle_comp, add)! {
+		if w.archetypes[i].fast_mask.equals(want) {
 			return i
 		}
 	}
@@ -390,6 +438,7 @@ fn (mut w World) find_or_create_archetype_delta(src_idx int, toggle_comp int, ad
 	for bit_idx := 0; bit_idx < w.components.len; bit_idx++ {
 		if want_bits[bit_idx] {
 			w.archetypes[arch_idx].mask.set(bit_idx)!
+			w.archetypes[arch_idx].fast_mask.set(bit_idx)
 			w.archetypes[arch_idx].columns << SoaColumn{
 				comp_id: u16(bit_idx)
 				stride:  w.components[bit_idx].stride
@@ -730,46 +779,25 @@ pub fn (w &World) query(spec QuerySpec) !QueryCursor {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized world')
 	}
 	spec.validate()!
+	mut with_m := Mask256{}
+	mut without_m := Mask256{}
 	for c in spec.with_components {
 		_ = w.validate_component(c)!
+		with_m.set(int(c.id))
 	}
 	for c in spec.without_components {
 		_ = w.validate_component(c)!
+		without_m.set(int(c.id))
 	}
 	mut arch_indices := []int{cap: w.archetypes.len}
-	mut ok := false
-	defer {
-		if !ok {
-			unsafe { arch_indices.free() }
-		}
-	}
 	for i := 0; i < w.archetypes.len; i++ {
 		if w.archetypes[i].entities.len == 0 {
 			continue
 		}
-		mut matches := true
-		for wc in spec.with_components {
-			has := w.archetypes[i].mask.test(int(wc.id))!
-			if !has {
-				matches = false
-				break
-			}
-		}
-		if !matches {
-			continue
-		}
-		for woc in spec.without_components {
-			has := w.archetypes[i].mask.test(int(woc.id))!
-			if has {
-				matches = false
-				break
-			}
-		}
-		if matches {
+		if w.archetypes[i].fast_mask.matches(with_m, without_m) {
 			arch_indices << i
 		}
 	}
-	ok = true
 	return QueryCursor{
 		world:          unsafe { w }
 		captured_epoch: w.epoch

@@ -719,6 +719,252 @@ fn run_app_raster_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'raster_tile_damage_invalid_config' {
+			if mut tt := raster.new_tile_damage_tracker(raster.TileDamageConfig{
+				viewport:                  ui.Rect{ x: 0, y: 0, width: 64, height: 64 }
+				tile_size:                 16
+				history_depth:             2
+				max_output_rects:          16
+				full_redraw_area_permille: 600
+				policy:                    .unset
+			}) {
+				tt.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'raster_tile_damage_multi_backbuffer_bit_exact' {
+			vp := ui.Rect{
+				x:      0
+				y:      0
+				width:  64
+				height: 64
+			}
+			mut tt := raster.new_tile_damage_tracker(raster.TileDamageConfig{
+				viewport:                  vp
+				tile_size:                 8
+				history_depth:             2
+				max_output_rects:          64
+				full_redraw_area_permille: 900
+				policy:                    .coalesce_strips
+			})!
+			defer {
+				tt.destroy()
+			}
+			mut rast := raster.new_software_rasterizer(raster.RasterConfig{
+				max_clip_depth:   4
+				max_damage_rects: 64
+				clear_rgba:       0x000000ff
+			})!
+			defer {
+				rast.destroy()
+			}
+			mut s0 := raster.new_surface(64, 64)!
+			defer {
+				s0.destroy()
+			}
+			mut s1 := raster.new_surface(64, 64)!
+			defer {
+				s1.destroy()
+			}
+			mut s_oracle := raster.new_surface(64, 64)!
+			defer {
+				s_oracle.destroy()
+			}
+			mut ws := ui.new_layout_workspace(8)!
+			defer {
+				ws.destroy()
+			}
+			mut prev_b := []raster.PaintBounds{len: 4}
+			unsafe { prev_b.flags.set(.noslices) }
+			defer {
+				unsafe { prev_b.free() }
+			}
+			mut next_b := []raster.PaintBounds{len: 4}
+			unsafe { next_b.flags.set(.noslices) }
+			defer {
+				unsafe { next_b.free() }
+			}
+			mut planned := []ui.Rect{len: 64}
+			unsafe { planned.flags.set(.noslices) }
+			defer {
+				unsafe { planned.free() }
+			}
+			mut check_clamped := []ui.Rect{len: 64}
+			unsafe { check_clamped.flags.set(.noslices) }
+			defer {
+				unsafe { check_clamped.free() }
+			}
+			mut prev_len := 0
+			mut all_exact := true
+			mut all_partial_disjoint := true
+			pad_ys := [i32(2), 14, 28, 42]!
+			fills := [u32(0xdd3333ff), 0x33dd33ff, 0x3366ddff, 0xdddd33ff]!
+
+			for f := 0; f < 4; f++ {
+				mut v := build_moving_box_view(pad_ys[f], fills[f])!
+				frame := v.render_into(vp, mut ws) or {
+					v.destroy()
+					return err
+				}
+				next_len := fill_bounds_from_frame(&frame, mut next_b) or {
+					v.destroy()
+					return err
+				}
+				age := if f < 2 { 0 } else { 2 }
+				sum := tt.plan_damage_into(raster.DamageFrameContext{
+					buffer_age:   age
+					target_valid: true
+					clear_opaque: true
+					revision:     u64(f + 1)
+				}, prev_b[..prev_len], next_b[..next_len], mut planned) or {
+					v.destroy()
+					return err
+				}
+
+				if f >= 2 {
+					if sum.full_redraw || sum.empty || sum.rect_count <= 0 {
+						all_partial_disjoint = false
+					} else {
+						cl := raster.clamp_disjoint_rects(planned[..sum.rect_count], 64,
+							64, 64, mut check_clamped) or {
+							v.destroy()
+							return err
+						}
+						if cl.status != .valid_disjoint || cl.count != sum.rect_count {
+							all_partial_disjoint = false
+						}
+					}
+				}
+				rast.render_frame(mut s_oracle, &frame) or {
+					v.destroy()
+					return err
+				}
+				if f % 2 == 0 {
+					_ = rast.render_frame_damaged(mut s0, &frame, planned[..sum.rect_count],
+						sum.full_redraw) or {
+						v.destroy()
+						return err
+					}
+					if !surfaces_equal(&s0, &s_oracle) {
+						all_exact = false
+					}
+				} else {
+					_ = rast.render_frame_damaged(mut s1, &frame, planned[..sum.rect_count],
+						sum.full_redraw) or {
+						v.destroy()
+						return err
+					}
+					if !surfaces_equal(&s1, &s_oracle) {
+						all_exact = false
+					}
+				}
+				tt.commit_presented() or {
+					v.destroy()
+					return err
+				}
+				for k := 0; k < next_len; k++ {
+					prev_b[k] = next_b[k]
+				}
+				prev_len = next_len
+				v.destroy()
+			}
+			bool_out = all_exact
+			bool_sec = all_partial_disjoint
+			int_out = i64(tt.committed_count())
+		}
+		'raster_tile_damage_fallback_atomic' {
+			vp := ui.Rect{
+				x:      0
+				y:      0
+				width:  100
+				height: 100
+			}
+			sentinel := ui.Rect{
+				x:      7
+				y:      7
+				width:  7
+				height: 7
+			}
+			mut dst := []ui.Rect{len: 8, init: sentinel}
+			unsafe { dst.flags.set(.noslices) }
+			defer {
+				unsafe { dst.free() }
+			}
+			// Part A: max_output_rects overflow falls back atomically without mutating dst.
+			mut tt_cap := raster.new_tile_damage_tracker(raster.TileDamageConfig{
+				viewport:                  vp
+				tile_size:                 10
+				history_depth:             2
+				max_output_rects:          2
+				full_redraw_area_permille: 900
+				policy:                    .coalesce_strips
+			})!
+			defer {
+				tt_cap.destroy()
+			}
+			_ = tt_cap.plan_rects_into(raster.DamageFrameContext{
+				buffer_age:   0
+				target_valid: true
+				clear_opaque: true
+				revision:     1
+			}, []ui.Rect{}, mut dst)!
+			tt_cap.commit_presented()!
+			mut scattered := []ui.Rect{len: 4}
+			unsafe { scattered.flags.set(.noslices) }
+			defer {
+				unsafe { scattered.free() }
+			}
+			scattered[0] = ui.Rect{ x: 2, y: 2, width: 4, height: 4 }
+			scattered[1] = ui.Rect{ x: 42, y: 2, width: 4, height: 4 }
+			scattered[2] = ui.Rect{ x: 82, y: 42, width: 4, height: 4 }
+			scattered[3] = ui.Rect{ x: 22, y: 82, width: 4, height: 4 }
+			sum_cap := tt_cap.plan_rects_into(raster.DamageFrameContext{
+				buffer_age:   1
+				target_valid: true
+				clear_opaque: true
+				revision:     2
+			}, scattered, mut dst)!
+			bool_out = sum_cap.full_redraw && sum_cap.rect_count == 0 && dst[0] == sentinel
+
+			// Part B: area_permille ceiling triggers atomic full_redraw without mutating dst.
+			mut tt_area := raster.new_tile_damage_tracker(raster.TileDamageConfig{
+				viewport:                  vp
+				tile_size:                 10
+				history_depth:             2
+				max_output_rects:          32
+				full_redraw_area_permille: 200
+				policy:                    .coalesce_strips
+			})!
+			defer {
+				tt_area.destroy()
+			}
+			_ = tt_area.plan_rects_into(raster.DamageFrameContext{
+				buffer_age:   0
+				target_valid: true
+				clear_opaque: true
+				revision:     1
+			}, []ui.Rect{}, mut dst)!
+			tt_area.commit_presented()!
+			mut big := []ui.Rect{len: 1}
+			unsafe { big.flags.set(.noslices) }
+			defer {
+				unsafe { big.free() }
+			}
+			big[0] = ui.Rect{ x: 10, y: 10, width: 60, height: 60 }
+			sum_area := tt_area.plan_rects_into(raster.DamageFrameContext{
+				buffer_age:   1
+				target_valid: true
+				clear_opaque: true
+				revision:     2
+			}, big, mut dst)!
+			bool_sec = sum_area.full_redraw && sum_area.rect_count == 0 && dst[0] == sentinel
+			status = 'area_and_cap_fallback'
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -770,6 +1016,9 @@ fn test_app_raster_contract() ! {
 		'damage-tracker-multi-backbuffer-is-disjoint-and-bit-exact',
 		'damage-tracker-split-ceiling-and-area-permille-fallback-atomically',
 		'damage-tracker-invalidate-resets-and-unplanned-commit-fails-closed',
+		'tile-damage-config-unset-policy-fails-closed',
+		'tile-damage-multi-backbuffer-disjoint-superset-and-bit-exact',
+		'tile-damage-area-and-cap-fallback-preserves-dst',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'app-raster'

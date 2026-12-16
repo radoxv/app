@@ -42,9 +42,10 @@ mutation, and a cycle-checked, read/write-conflict-aware deterministic system
 - World & SoA Archetype Storage:
   - `WorldConfig` (`max_entities`, `max_components`, `max_archetypes`, `wrap_policy slots.WrapPolicy`, `validate() !`)
   - `World`: `new_world`, `is_valid`, `entity_count`, `component_count`, `archetype_count`, `structural_epoch`, `register_component`, `spawn`, `despawn`, `is_alive`, `set_component`, `get_component_bytes`, `get_component_into(entity, comp, mut dst []u8) !bool`, `remove_component`, `has_component`, `query`, `destroy`
-- Mutation-Invalidated Query:
+- Mutation-Invalidated Query & Compatible Archetype Cache (`ecs/ecs.v`, `ecs/query_cache.v`):
   - `QuerySpec` (`with_components`, `without_components`, `validate() !`)
   - `QueryCursor` (`next() !(Entity, bool)`, `is_valid`, `destroy`)
+  - `CachedQuery` (`new_cached_query(w &World, spec QuerySpec) !CachedQuery`, `World.prepare_query(spec QuerySpec) !CachedQuery`, `is_valid`, `world_id`, `matched_archetype_count`, `cached_epoch`, `refresh(w &World) !int`, `open(w &World) !QueryCursor`, `begin(w &World) !`, `is_iter_valid(w &World) bool`, `next(w &World) !(Entity, bool)`, `destroy`)
 - System Dependency Scheduler:
   - `ConflictPolicy` (`.unset`, `.serialize_deterministic`, `.reject_undeclared_conflict`)
   - `SystemFn` (`fn (mut ctx bctx.Context, mut w World, user_data voidptr) !`), `SystemSpec` (`name`, `reads`, `writes`, `after`, `run_fn`, `user_data`, `validate() !`)
@@ -60,4 +61,11 @@ mutation, and a cycle-checked, read/write-conflict-aware deterministic system
   compiled conflict-free stages deterministically in topological order.
 - Any structural mutation (`spawn`, `despawn`, archetype migration in
   `set_component`, `remove_component`) increments `structural_epoch` and
-  invalidates open `QueryCursor`s fail-closed (`err_query_invalidated`).
+  invalidates open `QueryCursor`s and active `CachedQuery` iterations
+  fail-closed (`err_query_invalidated`).
+- `CachedQuery` is caller-owned, never mutates `&World` (safe for concurrent
+  readers sharing an immutable `&World` under TSan), caches structurally
+  compatible archetypes including currently empty ones (preserving parity when
+  an empty archetype refills without changing `archetype_count()`), and
+  `CachedQuery.open(w)` returns an independently owned `QueryCursor` with zero
+  shared cache ownership.
