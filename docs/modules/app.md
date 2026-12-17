@@ -32,7 +32,7 @@ reverse-order graceful shutdown, and semantically distinct `.liveness` vs
 
 ## Public API Summary
 
-- `pub const version = '0.4.0'`
+- `pub const version = '0.4.1'`
 - Enums (`.unset` first): `LifecycleState`, `ShutdownPolicy`, `ProbeKind`, `HealthStatus`
 - Callbacks & vtable: `ServiceInitFn`, `ServiceStartFn`, `ServiceStopFn`, `HealthCheckFn`, `AppWorkFn`, `ServiceRef` (with `validate() !`)
 - Configuration & reports: `AppConfig` (`validate() !`), `ServiceHealth`, `HealthReport`, `RunReport`

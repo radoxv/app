@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/app` are documented in this file.
 
-## [Unreleased]
-
+## 0.4.1
 - Hardening fixes across `app`, `app.plugins`, `app.terminal`, `app.ecs`,
   `app.ui`, and `app.raster`:
   - `app`: retry `App.stop` with a fallback deadline context inside `App.run`
