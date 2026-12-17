@@ -4,6 +4,33 @@ All notable changes to `radoxv/app` are documented in this file.
 
 ## [Unreleased]
 
+- Hardening fixes across `app`, `app.plugins`, `app.terminal`, `app.ecs`,
+  `app.ui`, and `app.raster`:
+  - `app`: retry `App.stop` with a fallback deadline context inside `App.run`
+    when the caller context expires or cancels between `ctx.is_done()` and
+    `App.stop`'s preflight check so started services are always stopped.
+  - `app.plugins`: enforce canonical `EntryRule.scope_prefix` (rejecting
+    `..`, `.`, `//`, control bytes, and backslashes), count `.unloading` and
+    reserved slots toward `max_plugins`, and use two-phase slot reservation so
+    rejected duplicate/capacity loads never consume `CapabilityRegistry` slots
+    and `Host.mtx` is never held across `CapabilityRegistry` calls.
+  - `app.terminal`: free vlib `MessageError.msg` on invalid `strconv.parse_int`
+    CLI integer flags under `-gc none`, remove redundant message free before
+    `errors.destroy_error` in `Cli.run`, and replace UTF-16 surrogates
+    (`0xD800..0xDFFF`) with `?` in `append_utf8_cp` so screen diffs emit valid
+    UTF-8.
+  - `app.ecs`: enforce transitive DAG reachability (bit-packed `[]u64`) under
+    `ConflictPolicy.reject_undeclared_conflict` so unordered write/read-write
+    conflicts across different topological levels are rejected.
+  - `app.ui`: harden `eval_spring_closed_form` with log-domain scaling and
+    factored `expm1` overdamped evaluation to avoid cancellation, premature
+    zero cutoffs, and intermediate overflows (failing closed on non-finite
+    results), and normalize `oklab_to_oklch` hue strictly into `[0, 2*pi)`.
+  - `app.raster`: stage `DamageTracker.plan_damage_into` into a preallocated
+    `candidate_delta` buffer so undersized `dst` rejections leave prior pending
+    plans and `dst` untouched, and validate all owned pools in
+    `DamageTracker.is_valid()`.
+
 ## 0.4.0
 
 - Submodule `app.raster` (`160700..160799`):

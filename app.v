@@ -629,6 +629,34 @@ pub fn (mut a App) stop(mut ctx bctx.Context) !RunReport {
 	return rep
 }
 
+fn (mut a App) stop_with_fallback(mut ctx bctx.Context) !RunReport {
+	if !ctx.is_done() {
+		return a.stop(mut ctx) or {
+			code := errors.code_of(err)
+			if code == err_canceled || code == err_timeout {
+				errors.destroy_error(err)
+				mut fallback_ctx := bctx.background_with_clock(a.cfg.clock.mono_source()) or {
+					errors.destroy_error(err)
+					bctx.background()
+				}
+				defer {
+					fallback_ctx.destroy()
+				}
+				return a.stop(mut fallback_ctx)
+			}
+			return err
+		}
+	}
+	mut fallback_ctx := bctx.background_with_clock(a.cfg.clock.mono_source()) or {
+		errors.destroy_error(err)
+		bctx.background()
+	}
+	defer {
+		fallback_ctx.destroy()
+	}
+	return a.stop(mut fallback_ctx)
+}
+
 // run starts all services, executes work_fn(mut ctx, user_data), and unconditionally performs reverse stop before returning.
 pub fn (mut a App) run(mut ctx bctx.Context, work_fn AppWorkFn, user_data voidptr) !RunReport {
 	if !a.is_valid() {
@@ -639,35 +667,13 @@ pub fn (mut a App) run(mut ctx bctx.Context, work_fn AppWorkFn, user_data voidpt
 	}
 	a.start(mut ctx)!
 	work_fn(mut ctx, user_data) or {
-		if ctx.is_done() {
-			mut fallback_ctx := bctx.background_with_clock(a.cfg.clock.mono_source()) or {
-				errors.destroy_error(err)
-				bctx.background()
-			}
-			_ = a.stop(mut fallback_ctx) or {
-				errors.destroy_error(err)
-				RunReport{}
-			}
-			fallback_ctx.destroy()
-		} else {
-			_ = a.stop(mut ctx) or {
-				errors.destroy_error(err)
-				RunReport{}
-			}
+		_ = a.stop_with_fallback(mut ctx) or {
+			errors.destroy_error(err)
+			RunReport{}
 		}
 		return err
 	}
-	if ctx.is_done() {
-		mut fallback_ctx := bctx.background_with_clock(a.cfg.clock.mono_source()) or {
-			errors.destroy_error(err)
-			bctx.background()
-		}
-		defer {
-			fallback_ctx.destroy()
-		}
-		return a.stop(mut fallback_ctx)
-	}
-	return a.stop(mut ctx)
+	return a.stop_with_fallback(mut ctx)
 }
 
 // check_health evaluates liveness or readiness with distinct lifecycle semantics.

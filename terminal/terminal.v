@@ -889,7 +889,11 @@ fn (c &Cli) parse_locked(args []string) !(ParsedArgs, int) {
 					}
 					.flag_int {
 						iv := strconv.parse_int(fval, 10, 64) or {
+							emsg := err.msg()
 							errors.destroy_error(err)
+							if emsg.len > 0 {
+								unsafe { emsg.free() }
+							}
 							unsafe { fval.free() }
 							return errors.new_literal(err_invalid_input, .invalid_input, 'invalid integer flag value')
 						}
@@ -920,7 +924,11 @@ fn (c &Cli) parse_locked(args []string) !(ParsedArgs, int) {
 				set_parsed_flag_string(mut parsed, fspec.name, val)
 			} else if fspec.kind == .flag_int {
 				iv := strconv.parse_int(val, 10, 64) or {
+					emsg := err.msg()
 					errors.destroy_error(err)
+					if emsg.len > 0 {
+						unsafe { emsg.free() }
+					}
 					return errors.new_literal(err_invalid_input, .invalid_input, 'invalid integer flag value')
 				}
 				set_parsed_flag_int(mut parsed, fspec.name, iv)
@@ -950,7 +958,11 @@ fn (c &Cli) parse_locked(args []string) !(ParsedArgs, int) {
 				set_parsed_flag_string(mut parsed, fspec.name, val)
 			} else if fspec.kind == .flag_int {
 				iv := strconv.parse_int(val, 10, 64) or {
+					emsg := err.msg()
 					errors.destroy_error(err)
+					if emsg.len > 0 {
+						unsafe { emsg.free() }
+					}
 					return errors.new_literal(err_invalid_input, .invalid_input, 'invalid integer flag value')
 				}
 				set_parsed_flag_int(mut parsed, fspec.name, iv)
@@ -1024,7 +1036,6 @@ pub fn (mut c Cli) run(mut ctx bctx.Context, args []string) !RunOutcome {
 		if is_cli_usage_error(code) {
 			msg := err.msg()
 			err_bytes := build_bounded_bytes(msg, c.cfg.max_output_bytes)
-			unsafe { msg.free() }
 			errors.destroy_error(err)
 			return RunOutcome{
 				exit_code:   exit_usage
@@ -1686,6 +1697,10 @@ pub fn (mut s Screen) clear_back() {
 }
 
 fn append_utf8_cp(mut buf []u8, cp u32) {
+	if (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff {
+		buf << `?`
+		return
+	}
 	if cp <= 0x7f {
 		buf << u8(cp)
 	} else if cp <= 0x7ff {
@@ -1695,13 +1710,11 @@ fn append_utf8_cp(mut buf []u8, cp u32) {
 		buf << u8(0xe0 | (cp >> 12))
 		buf << u8(0x80 | ((cp >> 6) & 0x3f))
 		buf << u8(0x80 | (cp & 0x3f))
-	} else if cp <= 0x10ffff {
+	} else {
 		buf << u8(0xf0 | (cp >> 18))
 		buf << u8(0x80 | ((cp >> 12) & 0x3f))
 		buf << u8(0x80 | ((cp >> 6) & 0x3f))
 		buf << u8(0x80 | (cp & 0x3f))
-	} else {
-		buf << `?`
 	}
 }
 

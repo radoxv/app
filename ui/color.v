@@ -361,8 +361,15 @@ pub fn oklab_to_oklch(lab Oklab) Oklch {
 		}
 	}
 	mut h := math.atan2(lab.b, lab.a)
-	if h < 0.0 {
-		h += 2.0 * math.pi
+	if !is_finite_f64(h) {
+		h = 0.0
+	} else {
+		if h < 0.0 {
+			h += 2.0 * math.pi
+		}
+		if h >= 2.0 * math.pi {
+			h = 0.0
+		}
 	}
 	return Oklch{
 		l:     lab.l

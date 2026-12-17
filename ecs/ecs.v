@@ -1135,6 +1135,7 @@ pub fn (s &Schedule) compile() !SchedulePlan {
 	mut indeg := []int{len: n, cap: n}
 	mut done := []bool{len: n, cap: n}
 	mut level := []int{cap: n}
+	mut topo := []int{cap: n}
 	mut stages := [][]string{cap: n}
 	mut ok := false
 	defer {
@@ -1149,6 +1150,7 @@ pub fn (s &Schedule) compile() !SchedulePlan {
 			indeg.free()
 			done.free()
 			level.free()
+			topo.free()
 		}
 		if !ok {
 			for i := 0; i < stages.len; i++ {
@@ -1198,19 +1200,13 @@ pub fn (s &Schedule) compile() !SchedulePlan {
 		}
 		for u in level {
 			done[u] = true
+			topo << u
 			visited++
 			for v in succs[u] {
 				indeg[v]--
 			}
 		}
 		if s.cfg.conflict_policy == .reject_undeclared_conflict {
-			for p := 0; p < level.len; p++ {
-				for q := p + 1; q < level.len; q++ {
-					if systems_conflict(&s.systems[level[p]], &s.systems[level[q]]) {
-						return errors.new_literal(err_access_conflict, .conflict, 'undeclared component access conflict in schedule')
-					}
-				}
-			}
 			mut stage_names := []string{cap: level.len}
 			for u in level {
 				sname := s.systems[u].name
@@ -1247,6 +1243,45 @@ pub fn (s &Schedule) compile() !SchedulePlan {
 	}
 	if visited < n {
 		return errors.new_literal(err_cycle_detected, .conflict, 'dependency cycle detected in schedule')
+	}
+	if s.cfg.conflict_policy == .reject_undeclared_conflict {
+		wpr := 1 + (n - 1) / 64
+		words_u64 := memory.checked_mul_u64(u64(n), u64(wpr)) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'schedule reachability bitset overflow')
+		}
+		bytes_u64 := memory.checked_mul_u64(words_u64, u64(sizeof(u64))) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'schedule reachability bitset byte overflow')
+		}
+		if words_u64 > u64(max_i32) || bytes_u64 > u64(max_i32) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'schedule reachability bitset exceeds i32')
+		}
+		mut reach := []u64{len: int(words_u64), cap: int(words_u64)}
+		defer {
+			unsafe { reach.free() }
+		}
+		for ti := n - 1; ti >= 0; ti-- {
+			u := topo[ti]
+			u_base := u * wpr
+			for v in succs[u] {
+				reach[u_base + (v >> 6)] |= u64(1) << u64(v & 63)
+				v_base := v * wpr
+				for k := 0; k < wpr; k++ {
+					reach[u_base + k] |= reach[v_base + k]
+				}
+			}
+		}
+		for i := 0; i < n; i++ {
+			i_base := i * wpr
+			for j := i + 1; j < n; j++ {
+				i_to_j := (reach[i_base + (j >> 6)] & (u64(1) << u64(j & 63))) != 0
+				j_to_i := (reach[j * wpr + (i >> 6)] & (u64(1) << u64(i & 63))) != 0
+				if !i_to_j && !j_to_i && systems_conflict(&s.systems[i], &s.systems[j]) {
+					return errors.new_literal(err_access_conflict, .conflict, 'undeclared component access conflict in schedule')
+				}
+			}
+		}
 	}
 	ok = true
 	return SchedulePlan{

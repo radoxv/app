@@ -648,6 +648,38 @@ fn is_safe_ident(s string) bool {
 	return true
 }
 
+fn is_canonical_scope_prefix(path string) bool {
+	if path == '' || path[0] != `/` || !observe.is_valid_utf8(path) {
+		return false
+	}
+	if path.len > 1 && path[path.len - 1] == `/` {
+		return false
+	}
+	mut seg_start := 1
+	for i := 1; i <= path.len; i++ {
+		if i < path.len {
+			b := path[i]
+			if b < 0x20 || b == 0x7f || b == `\\` {
+				return false
+			}
+		}
+		if i == path.len || path[i] == `/` {
+			seg_len := i - seg_start
+			if seg_len == 0 && path.len > 1 {
+				return false
+			}
+			if seg_len == 1 && path[seg_start] == `.` {
+				return false
+			}
+			if seg_len == 2 && path[seg_start] == `.` && path[seg_start + 1] == `.` {
+				return false
+			}
+			seg_start = i + 1
+		}
+	}
+	return true
+}
+
 // EntryRule binds one allowed host-to-plugin entry name to the mandatory capability right and canonical scope prefix
 // enforced by Host.call before dispatching to the sandbox provider or trusted native callback.
 pub struct EntryRule {
@@ -660,10 +692,8 @@ pub:
 // validate enforces safe entry name, non-zero valid capability right bitmask, and non-empty canonical scope_prefix.
 pub fn (r EntryRule) validate() ! {
 	if !is_safe_ident(r.entry) || r.required_right == 0
-		|| (r.required_right & ~capabilities.right_all_valid) != 0 || r.scope_prefix.len == 0
-		|| r.scope_prefix[0] != `/`
-		|| (r.scope_prefix.len > 1 && r.scope_prefix[r.scope_prefix.len - 1] == `/`)
-		|| !observe.is_valid_utf8(r.scope_prefix) {
+		|| (r.required_right & ~capabilities.right_all_valid) != 0
+		|| !is_canonical_scope_prefix(r.scope_prefix) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid plugin entry rule')
 	}
 }
@@ -804,7 +834,9 @@ pub fn (mut u UnloadReport) destroy() {
 struct LoadedPlugin {
 mut:
 	gen          u32
+	prev_gen     u32
 	state        PluginState
+	reserved     bool
 	manifest     Manifest
 	artifact     []u8
 	cap_token    capabilities.CapabilityToken
@@ -928,8 +960,14 @@ pub fn (h &Host) plugin_state(handle PluginHandle) PluginState {
 	m.lock()
 	idx := int(handle.slot_idx)
 	mut st := PluginState.unset
-	if idx >= 0 && idx < h.plugins.len && h.plugins[idx].gen == handle.gen {
-		st = h.plugins[idx].state
+	if idx >= 0 && idx < h.plugins.len {
+		if h.plugins[idx].reserved {
+			if h.plugins[idx].prev_gen != 0 && h.plugins[idx].prev_gen == handle.gen {
+				st = .unloaded
+			}
+		} else if h.plugins[idx].gen == handle.gen {
+			st = h.plugins[idx].state
+		}
 	}
 	m.unlock()
 	return st
@@ -956,14 +994,12 @@ fn scope_has_prefix(target_scope string, prefix string) bool {
 	return false
 }
 
-fn (mut h Host) register_plugin_locked(manifest Manifest, artifact_bytes []u8, tok capabilities.CapabilityToken, native_ref NativePluginRef) !PluginHandle {
+fn (mut h Host) reserve_plugin_slot_locked(manifest Manifest, artifact_bytes []u8, native_ref NativePluginRef) !(int, u32) {
 	mut active := 0
 	mut free_slot := -1
 	for i := 0; i < h.plugins.len; i++ {
-		if h.plugins[i].state == .loaded || h.plugins[i].state == .unloading {
-			if h.plugins[i].state == .loaded {
-				active++
-			}
+		if h.plugins[i].state == .loaded || h.plugins[i].state == .unloading || h.plugins[i].reserved {
+			active++
 			if h.plugins[i].manifest.id == manifest.id {
 				return errors.new_literal(err_duplicate_plugin, .conflict, 'plugin id already loaded')
 			}
@@ -987,12 +1023,15 @@ fn (mut h Host) register_plugin_locked(manifest Manifest, artifact_bytes []u8, t
 	if h.next_gen == 0 {
 		h.next_gen = 1
 	}
+	prev_gen := if free_slot >= 0 { h.plugins[free_slot].gen } else { u32(0) }
 	entry := LoadedPlugin{
 		gen:          gen
-		state:        .loaded
+		prev_gen:     prev_gen
+		state:        .unloaded
+		reserved:     true
 		manifest:     cloned
 		artifact:     art_copy
-		cap_token:    tok
+		cap_token:    capabilities.CapabilityToken{}
 		native_ref:   native_ref
 		active_calls: 0
 	}
@@ -1004,6 +1043,44 @@ fn (mut h Host) register_plugin_locked(manifest Manifest, artifact_bytes []u8, t
 		h.plugins << entry
 	}
 	ok = true
+	return slot_idx, gen
+}
+
+// Two-phase admission avoids holding h.mtx across h.caps.issue_root (eliminating lock-order
+// inversion with CapabilityRegistry callbacks that inspect Host) while still preventing
+// rejected duplicate/capacity loads from consuming capability registry slots.
+fn (mut h Host) register_plugin(manifest Manifest, artifact_bytes []u8, cap_spec capabilities.CapabilitySpec, native_ref NativePluginRef) !PluginHandle {
+	mut m := h.mtx
+	m.lock()
+	slot_idx, gen := h.reserve_plugin_slot_locked(manifest, artifact_bytes, native_ref) or {
+		m.unlock()
+		return err
+	}
+	m.unlock()
+
+	tok := h.caps.issue_root(cap_spec) or {
+		errors.destroy_error(err)
+		m.lock()
+		h.plugins[slot_idx].manifest.destroy()
+		if h.plugins[slot_idx].artifact.cap > 0 {
+			unsafe { h.plugins[slot_idx].artifact.free() }
+		}
+		h.plugins[slot_idx].artifact = []u8{}
+		h.plugins[slot_idx].native_ref = NativePluginRef{}
+		h.plugins[slot_idx].state = .unloaded
+		h.plugins[slot_idx].reserved = false
+		h.plugins[slot_idx].gen = h.plugins[slot_idx].prev_gen
+		h.plugins[slot_idx].prev_gen = 0
+		m.unlock()
+		return errors.new_literal(err_capability_denied, .conflict, 'failed to issue plugin capability token')
+	}
+
+	m.lock()
+	h.plugins[slot_idx].cap_token = tok
+	h.plugins[slot_idx].prev_gen = 0
+	h.plugins[slot_idx].reserved = false
+	h.plugins[slot_idx].state = .loaded
+	m.unlock()
 	return PluginHandle{
 		host_id:  h.id
 		slot_idx: u32(slot_idx)
@@ -1044,22 +1121,11 @@ pub fn (mut h Host) load_sandboxed(mut ctx bctx.Context, manifest Manifest, arti
 	if (cap_spec.rights & manifest.required_rights) != manifest.required_rights {
 		return errors.new_literal(err_capability_denied, .conflict, 'capability spec lacks manifest required_rights')
 	}
-	tok := h.caps.issue_root(cap_spec) or {
+	cap_spec.validate() or {
 		errors.destroy_error(err)
-		return errors.new_literal(err_capability_denied, .conflict, 'failed to issue plugin capability token')
+		return errors.new_literal(err_capability_denied, .conflict, 'invalid plugin capability spec')
 	}
-	mut m := h.mtx
-	m.lock()
-	handle := h.register_plugin_locked(manifest, artifact_bytes, tok, NativePluginRef{}) or {
-		m.unlock()
-		if _ := h.caps.revoke(tok) {
-		} else {
-			errors.destroy_error(err)
-		}
-		return err
-	}
-	m.unlock()
-	return handle
+	return h.register_plugin(manifest, artifact_bytes, cap_spec, NativePluginRef{})
 }
 
 // load_trusted_native loads an explicitly trusted native plugin ONLY when HostConfig.allow_trusted_native,
@@ -1089,22 +1155,11 @@ pub fn (mut h Host) load_trusted_native(mut ctx bctx.Context, manifest Manifest,
 	if (cap_spec.rights & manifest.required_rights) != manifest.required_rights {
 		return errors.new_literal(err_capability_denied, .conflict, 'capability spec lacks manifest required_rights')
 	}
-	tok := h.caps.issue_root(cap_spec) or {
+	cap_spec.validate() or {
 		errors.destroy_error(err)
-		return errors.new_literal(err_capability_denied, .conflict, 'failed to issue plugin capability token')
+		return errors.new_literal(err_capability_denied, .conflict, 'invalid plugin capability spec')
 	}
-	mut m := h.mtx
-	m.lock()
-	handle := h.register_plugin_locked(manifest, artifact_bytes, tok, native_ref) or {
-		m.unlock()
-		if _ := h.caps.revoke(tok) {
-		} else {
-			errors.destroy_error(err)
-		}
-		return err
-	}
-	m.unlock()
-	return handle
+	return h.register_plugin(manifest, artifact_bytes, cap_spec, native_ref)
 }
 
 fn map_sandbox_err(err IError) IError {
@@ -1144,7 +1199,19 @@ pub fn (mut h Host) call(mut ctx bctx.Context, handle PluginHandle, entry string
 	mut m := h.mtx
 	m.lock()
 	idx := int(handle.slot_idx)
-	if idx < 0 || idx >= h.plugins.len || h.plugins[idx].gen != handle.gen {
+	if idx < 0 || idx >= h.plugins.len {
+		m.unlock()
+		return errors.new_literal(err_plugin_not_found, .not_found, 'plugin handle not found')
+	}
+	if h.plugins[idx].reserved {
+		if h.plugins[idx].prev_gen != 0 && h.plugins[idx].prev_gen == handle.gen {
+			m.unlock()
+			return errors.new_literal(err_plugin_unloaded, .closed, 'plugin handle has been unloaded')
+		}
+		m.unlock()
+		return errors.new_literal(err_plugin_not_found, .not_found, 'plugin handle not found')
+	}
+	if h.plugins[idx].gen != handle.gen {
 		m.unlock()
 		return errors.new_literal(err_plugin_not_found, .not_found, 'plugin handle not found')
 	}
@@ -1298,7 +1365,19 @@ pub fn (mut h Host) unload(handle PluginHandle) !UnloadReport {
 	mut m := h.mtx
 	m.lock()
 	idx := int(handle.slot_idx)
-	if idx < 0 || idx >= h.plugins.len || h.plugins[idx].gen != handle.gen {
+	if idx < 0 || idx >= h.plugins.len {
+		m.unlock()
+		return errors.new_literal(err_plugin_not_found, .not_found, 'plugin handle not found')
+	}
+	if h.plugins[idx].reserved {
+		if h.plugins[idx].prev_gen != 0 && h.plugins[idx].prev_gen == handle.gen {
+			m.unlock()
+			return errors.new_literal(err_plugin_unloaded, .closed, 'plugin already unloaded')
+		}
+		m.unlock()
+		return errors.new_literal(err_plugin_not_found, .not_found, 'plugin handle not found')
+	}
+	if h.plugins[idx].gen != handle.gen {
 		m.unlock()
 		return errors.new_literal(err_plugin_not_found, .not_found, 'plugin handle not found')
 	}
