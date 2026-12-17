@@ -716,3 +716,114 @@ fn test_reentrant_register_during_start_and_stop_with_full_parent_children() ! {
 	assert rep.final_state == .stopped
 	assert a.state() == .stopped
 }
+
+struct StepClockState {
+mut:
+	ticks u64
+}
+
+fn step_clock_now_ns(user_data voidptr) u64 {
+	mut st := unsafe { &StepClockState(user_data) }
+	st.ticks++
+	return st.ticks
+}
+
+fn noop_work_ok(mut ctx bctx.Context, user_data voidptr) ! {
+	_ = ctx
+	_ = user_data
+}
+
+fn noop_work_err(mut ctx bctx.Context, user_data voidptr) ! {
+	_ = ctx
+	_ = user_data
+	return errors.new_literal(910099, .unavailable, 'work failed')
+}
+
+fn test_run_stops_services_when_deadline_expires_between_work_and_stop() ! {
+	clk := make_test_clock()!
+
+	// Case 1: work_fn succeeds; step clock crosses deadline right between ctx.is_done() and stop().
+	// Trace: with_deadline(1) + start_check(2) + phase1(3) + phase2(4) + is_done(5 < 6) -> stop check(6 >= 6).
+	mut sc1 := &StepClockState{}
+	defer {
+		unsafe { free(sc1) }
+	}
+	src1 := bctx.new_monotonic_source(step_clock_now_ns, voidptr(sc1), 42)!
+	mut root1 := bctx.background_with_clock(src1)!
+	defer {
+		root1.destroy()
+	}
+	mut dl1, mut c1 := bctx.with_deadline_bounded(mut root1, u64(6), 4, 4)!
+	defer {
+		c1.close()
+		dl1.destroy()
+	}
+	mut a1 := new_app(AppConfig{
+		max_services:        2
+		shutdown_timeout_ms: 500
+		shutdown_policy:     .best_effort_all
+		clock:               clk
+	})!
+	defer {
+		a1.destroy()
+	}
+	mut evs1 := EventLog{
+		items: []string{cap: 8}
+	}
+	unsafe { evs1.items.flags.set(.noslices) }
+	defer {
+		unsafe { evs1.items.free() }
+	}
+	mut st1 := TestSvcState{}
+	a1.register(make_svc(mut st1, 's1', &evs1, '1'))!
+	rep1 := a1.run(mut dl1, noop_work_ok, unsafe { nil })!
+	assert sc1.ticks == 6 // tick 5 < 6 at is_done(), tick 6 >= 6 triggered fallback stop
+	assert rep1.started_count == 1
+	assert rep1.stopped_count == 1
+	assert rep1.final_state == .stopped
+	assert a1.state() == .stopped
+	assert evs1.items.len == 3 && evs1.items[2] == 'x1'
+
+	// Case 2: work_fn fails; step clock crosses deadline right between ctx.is_done() and stop().
+	mut sc2 := &StepClockState{}
+	defer {
+		unsafe { free(sc2) }
+	}
+	src2 := bctx.new_monotonic_source(step_clock_now_ns, voidptr(sc2), 43)!
+	mut root2 := bctx.background_with_clock(src2)!
+	defer {
+		root2.destroy()
+	}
+	mut dl2, mut c2 := bctx.with_deadline_bounded(mut root2, u64(6), 4, 4)!
+	defer {
+		c2.close()
+		dl2.destroy()
+	}
+	mut a2 := new_app(AppConfig{
+		max_services:        2
+		shutdown_timeout_ms: 500
+		shutdown_policy:     .best_effort_all
+		clock:               clk
+	})!
+	defer {
+		a2.destroy()
+	}
+	mut evs2 := EventLog{
+		items: []string{cap: 8}
+	}
+	unsafe { evs2.items.flags.set(.noslices) }
+	defer {
+		unsafe { evs2.items.free() }
+	}
+	mut st2 := TestSvcState{}
+	a2.register(make_svc(mut st2, 's2', &evs2, '2'))!
+	if _ := a2.run(mut dl2, noop_work_err, unsafe { nil }) {
+		assert false, 'work error must propagate'
+	} else {
+		assert errors.code_of(err) == 910099
+		errors.destroy_error(err)
+	}
+	assert sc2.ticks == 6
+	assert a2.state() == .stopped
+	assert evs2.items.len == 3 && evs2.items[2] == 'x2'
+}

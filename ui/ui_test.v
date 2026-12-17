@@ -3,6 +3,7 @@ module ui
 import app
 import base.context as bctx
 import base.errors
+import math
 import state
 
 struct CounterModel {
@@ -1342,4 +1343,197 @@ fn test_window_concurrent_health_and_affinity_tsan() ! {
 	t.wait()
 	assert res.cross_err == err_thread_affinity
 	win.close()!
+}
+
+fn test_motion_spring_large_overdamped_zeta_and_oklch_hue_range() ! {
+	// Large overdamped zeta must not suffer catastrophic cancellation (frozen at 1.0).
+	// True slow root r1 = -1 / (2e9) = -5e-10 -> x(1e10) = exp(-5) ~= 0.006737947.
+	s_cancel := eval_spring_closed_form(1.0, 0.0, 1.0, 1.0e9, 1.0e10)!
+	assert is_finite_f64(s_cancel.position) && is_finite_f64(s_cancel.velocity)
+	assert s_cancel.position > 0.0067 && s_cancel.position < 0.0068
+
+	// Very large overdamped zeta where zeta*zeta overflows f64 must not produce NaN.
+	s_huge := eval_spring_closed_form(1.0, 0.0, 1.0, 1.0e160, 1.0)!
+	assert is_finite_f64(s_huge.position) && is_finite_f64(s_huge.velocity)
+	assert s_huge.position > 0.999 && s_huge.position <= 1.0
+
+	// High-precision extreme overdamped regressions covering nonzero v0, slow/fast mode scaling,
+	// cancellation-free tiny-omega0, and non-underflowing small-dt dynamics.
+	s_adv1 := eval_spring_closed_form(0.0, 1.0, 1.0e-308, 1.0e308, 1.0)!
+	assert s_adv1.position > 0.4323 && s_adv1.position < 0.4324
+	assert s_adv1.velocity > 0.1353 && s_adv1.velocity < 0.1354
+
+	s_adv2 := eval_spring_closed_form(1.0, 0.0, 1.0, 1.0e308, 1.0e308)!
+	assert s_adv2.position > 0.6065 && s_adv2.position < 0.6066
+	assert s_adv2.velocity < -2.9e-309 && s_adv2.velocity > -3.2e-309
+
+	s_adv3 := eval_spring_closed_form(0.0, 1.0, 1.0e308, 2.0, 1.0e-309)!
+	assert s_adv3.position > 8.2e-310 && s_adv3.position < 8.3e-310
+	assert s_adv3.velocity > 0.6664 && s_adv3.velocity < 0.6666
+
+	s_adv4 := eval_spring_closed_form(1.0, 0.0, 1.0e308, 1.0e308, 1.0)!
+	assert s_adv4.position > 0.6065 && s_adv4.position < 0.6066
+	assert s_adv4.velocity < -0.3032 && s_adv4.velocity > -0.3033
+
+	s_tiny_w := eval_spring_closed_form(0.0, 1.0, 1.0e-308, 2.0, 1.0)!
+	assert s_tiny_w.position > 0.999999 && s_tiny_w.position <= 1.0
+	assert s_tiny_w.velocity > 0.999999 && s_tiny_w.velocity <= 1.0
+
+	s_tiny_w2 := eval_spring_closed_form(1.0, 1.0, 1.0e-308, 1.0e160, 1.0)!
+	assert s_tiny_w2.position > 1.999999 && s_tiny_w2.position <= 2.000001
+	assert s_tiny_w2.velocity > 0.999999 && s_tiny_w2.velocity <= 1.0
+
+	s_small_dt := eval_spring_closed_form(1.0, 0.0, 1.0e153, 1.0e154, 1.0e-310)!
+	assert s_small_dt.position > 0.999999 && s_small_dt.position <= 1.0
+	assert s_small_dt.velocity < -9.98e-5 && s_small_dt.velocity > -1.0e-4
+
+	// Critically damped large x0 past arg > 700 must scale cleanly rather than returning 0.
+	s_crit_big := eval_spring_closed_form(1.0e308, 0.0, 1.0, 1.0, 701.0)!
+	assert s_crit_big.position > 2_546_200.0 && s_crit_big.position < 2_546_350.0
+	assert s_crit_big.velocity < -2_542_600.0 && s_crit_big.velocity > -2_542_700.0
+
+	// ADV2-01: Critical damping expanded velocity must not cancel to 0 at tiny a = omega0*t.
+	s_crit_vel := eval_spring_closed_form(1.0, 0.0, 1.0e154, 1.0, 1.0e-308)!
+	assert s_crit_vel.position > 0.999999 && s_crit_vel.position <= 1.0
+	assert s_crit_vel.velocity < -0.999999 && s_crit_vel.velocity > -1.000001
+
+	// ADV2-02: Underdamped sinc formulation preserves finite results across tiny phase & large inputs.
+	s_und1 := eval_spring_closed_form(0.0, 1.0e308, 1.0e-308, 0.0, 1.0e-308)!
+	assert s_und1.position > 0.999999 && s_und1.position < 1.000001
+	assert s_und1.velocity > 0.999999e308 && s_und1.velocity <= 1.000001e308
+
+	s_und2 := eval_spring_closed_form(1.5e308, 0.0, 1.0, 0.75, 1.0)!
+	assert s_und2.position > 1.0526e308 && s_und2.position < 1.0527e308
+	assert s_und2.velocity < -6.5800e307 && s_und2.velocity > -6.5801e307
+
+	s_und3 := eval_spring_closed_form(10.0, 0.0, 1.6e308, 0.8, 1.0e-307)!
+	assert s_und3.position < -3.360e-5 && s_und3.position > -3.361e-5
+	assert s_und3.velocity > 1.2833e303 && s_und3.velocity < 1.2835e303
+
+	// ADV2-03: Overdamped exact slow-mode cancellation preserves fast mode, and opposite-sign large sums avoid premature overflow.
+	s_fast_only := eval_spring_closed_form(1.0e100, -2.0e100, 1.0, 1.25, 100.0)!
+	assert s_fast_only.position > 1.3838e13 && s_fast_only.position < 1.3840e13
+	assert s_fast_only.velocity < -2.7677e13 && s_fast_only.velocity > -2.7679e13
+
+	s_opp_big := eval_spring_closed_form(-1.5e308, 1.5e308, 0.01, 2.0, 2.0)!
+	assert s_opp_big.position > 1.3832e308 && s_opp_big.position < 1.3833e308
+	assert s_opp_big.velocity > 1.3846e308 && s_opp_big.velocity < 1.3847e308
+
+	// ADV2-06: Continuity across zeta == 1 at large t (zero discontinuity around 1 +- 1e-6).
+	s_below := eval_spring_closed_form(1.0e308, 0.0, 1.0, 0.9999990000000001, 700.0)!
+	assert s_below.position > 5_837_900.0 && s_below.position < 5_838_000.0
+	s_above := eval_spring_closed_form(1.0e308, 0.0, 1.0, 1.000001, 700.0)!
+	assert s_above.position > 8_095_000.0 && s_above.position < 8_095_100.0
+
+	// ADV2-04: Large undamped phase losing reduction accuracy must fail closed (never conceal overflow).
+	if _ := eval_spring_closed_form(2.3e292, 0.0, 9007199254741002.0, 0.0, 3.0) {
+		assert false, 'unreliable large underdamped phase must fail closed'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// ADV3-01: Scaled overdamped fast-mode exact slow-mode cancellation (roots -1 and -4).
+	s_fast_scaled := eval_spring_closed_form(1.0e100, -4.0e100, 2.0, 1.25, 50.0)!
+	assert s_fast_scaled.position > 1.3838e13 && s_fast_scaled.position < 1.3840e13
+	assert s_fast_scaled.velocity < -5.5355e13 && s_fast_scaled.velocity > -5.5357e13
+
+	// ADV3-02: Direct underdamped phase multiplication preserves exact product near pi so overflow fails closed.
+	if _ := eval_spring_closed_form(5.0e304, 0.0, 1152921504606846976.0, 0.0, 2.72489726406925e-18) {
+		assert false, 'underdamped derivative overflow near pi must fail closed'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// ADV3-03: Direct critical arg = omega0 * dt_s preserves 1 - arg near 1 + 2^-49.
+	s_crit_near1 := eval_spring_closed_form(0.0, 1152921504606846976.0, 1152921504606846976.0,
+		1.0, 8.67361737988405e-19)!
+	assert s_crit_near1.velocity < -753.41 && s_crit_near1.velocity > -753.43
+
+	// Rev-R3 LOW: Direct underdamped phase avoids log-exp drift at phi = 1e9.
+	s_phase_1e9 := eval_spring_closed_form(1.0, 0.0, 1.0e300, 0.0, 1.0e-291)!
+	assert s_phase_1e9.position > 0.837887 && s_phase_1e9.position < 0.837888
+
+	// ADV4-01: Dimensionless zeta*(1+sigma) evaluated before omega0 avoids k2=0.6000000000000001 drift.
+	p2_300 := math.ldexp(1.0, 300)
+	s_adv4_1 := eval_spring_closed_form(p2_300, -0.6 * p2_300, 0.3, 1.25, 333.0)!
+	assert s_adv4_1.position > 3443.1 && s_adv4_1.position < 3443.3
+	assert s_adv4_1.velocity < -2065.8 && s_adv4_1.velocity > -2066.0
+
+	// ADV4-02: FMA-compensated phase residual detects derivative overflow near pi.
+	if _ := eval_spring_closed_form(1.0e306, 0.0, 1152921504606847232.0, 0.0, 2.7248972640692428e-18) {
+		assert false, 'compensated phase residual must reveal derivative overflow'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// ADV4-03: FMA-computed (1 - omega0*dt_s) preserves exact velocity when omega0*dt_s rounds to 1.
+	w_adv4_3 := 1.0 + math.ldexp(1.0, -27)
+	t_adv4_3 := 1.0 - math.ldexp(1.0, -27)
+	s_adv4_3 := eval_spring_closed_form(0.0, math.ldexp(1.0, 60), w_adv4_3, 1.0, t_adv4_3)!
+	assert s_adv4_3.velocity > 23.544 && s_adv4_3.velocity < 23.545
+
+	// ADV5-01: 106-bit compensated roots preserve fast mode even under non-exact-binary zeta/omega0.
+	p2_78 := math.ldexp(1.0, 78)
+	v0_adv5_1 := -(6.0 - 48.0 * math.ldexp(1.0, -52)) * p2_78
+	z_adv5_1 := 1.25 - 6.0 * math.ldexp(1.0, -52)
+	s_adv5_1 := eval_spring_closed_form(p2_78, v0_adv5_1, 3.0, z_adv5_1, 9.0)!
+	assert s_adv5_1.position > 1.067 && s_adv5_1.position < 1.068
+	assert s_adv5_1.velocity < -6.405 && s_adv5_1.velocity > -6.407
+
+	// ADV5-02: Log-domain safety margin fails closed when true derivative exceeds max_f64 by ~5e-14.
+	if _ := eval_spring_closed_form(8.174841830257653e304, 0.0, 1152921504606847232.0,
+		0.0, 2.7248972640692447e-18)
+	{
+		assert false, 'overflow within log-domain rounding margin of max_f64 must fail closed'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// ADV6-01: Exponent-normalized 106-bit modal numerator preserves slow mode when omega0*g_lo underflows binary64.
+	s_adv6_1 := eval_spring_closed_form(math.ldexp(1.0, 122), -math.ldexp(1.0, -837),
+		math.ldexp(1.0, -1020), math.ldexp(1.0, 60), math.ldexp(1.0, 966))!
+	assert s_adv6_1.position < -0.999999999 && s_adv6_1.position > -1.000000001
+	// Time-rescaled equivalent (omega0*2^500, v0*2^500, dt*2^-500 -> same x(t) = -1.0).
+	s_adv6_1_s := eval_spring_closed_form(math.ldexp(1.0, 122), -math.ldexp(1.0, -337),
+		math.ldexp(1.0, -520), math.ldexp(1.0, 60), math.ldexp(1.0, 466))!
+	assert s_adv6_1_s.position < -0.999999999 && s_adv6_1_s.position > -1.000000001
+
+	// ADV7-01: Deep >200-bit slow-mode cancellation recovered via exact Vieta polynomial Q = v0^2 + 2*w*z*x0*v0 + w^2*x0^2.
+	u52 := math.ldexp(1.0, -52)
+	s_adv7_1 := eval_spring_closed_form(math.ldexp(1.0, 208), -(1.0 + 2.0 * u52) * math.ldexp(1.0,
+		260), 1.0 + u52, math.ldexp(1.0, 51) * (1.0 + u52), math.ldexp(1.0, -44))!
+	assert s_adv7_1.position < -0.999999999 && s_adv7_1.position > -1.000000001
+	assert s_adv7_1.velocity > 2.2204e-16 && s_adv7_1.velocity < 2.2205e-16
+
+	// Rev-R6 subnormal modal numerator precision: normalized arithmetic avoids subnormal quantization.
+	s_subnorm := eval_spring_closed_form(1.2345e-20, 1.1e-320, 1.0e-300, z_adv5_1, 1.0e300)!
+	assert s_subnorm.position > 1.2880e-20 && s_subnorm.position < 1.2882e-20
+
+	// Extreme finite inputs whose true derivative overflows f64 must fail closed (never return Inf/NaN).
+	if _ := eval_spring_closed_form(1.0e308, 0.0, 1.0e10, 1.0, 1.0e-10) {
+		assert false, 'spring overflow to non-finite sample must fail closed'
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+}
+
+fn test_oklab_to_oklch_tiny_negative_b_hue_in_half_open_range() {
+	// oklab_to_oklch must keep h_rad strictly in [0, 2*pi) even for tiny negative b or NaN inputs.
+	lch := oklab_to_oklch(Oklab{
+		l: 0.5
+		a: 1.0
+		b: -1.0e-17
+	})
+	assert lch.h_rad >= 0.0 && lch.h_rad < 2.0 * math.pi
+	lch_nan := oklab_to_oklch(Oklab{
+		l: 0.5
+		a: math.nan()
+		b: 1.0
+	})
+	assert lch_nan.h_rad >= 0.0 && lch_nan.h_rad < 2.0 * math.pi
 }

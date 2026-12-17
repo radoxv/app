@@ -619,3 +619,220 @@ fn test_schedule_run_canceled_context_fails_closed() {
 	}
 	assert cnt.calls == 0
 }
+
+fn test_schedule_strict_rejects_unordered_conflict_across_topological_levels() {
+	mut w := new_world(WorldConfig{
+		max_entities:   8
+		max_components: 4
+		max_archetypes: 4
+		wrap_policy:    .retire_slot
+	}) or { panic('new_world') }
+	defer {
+		w.destroy()
+	}
+	c_pos := w.register_component(ComponentDesc{
+		name:        'pos'
+		size_bytes:  8
+		align_bytes: 4
+	}) or { panic('reg pos') }
+	writes_pos := [c_pos]
+	after_b := ['sys_b']
+	after_ba := ['sys_b', 'sys_a']
+	defer {
+		unsafe {
+			(&array(&writes_pos)).free()
+			(&array(&after_b)).free()
+			(&array(&after_ba)).free()
+		}
+	}
+
+	// sys_a (level 0) and sys_c (level 1, after sys_b) have NO ordering edge between them
+	// yet both write c_pos -> strict policy must reject with err_access_conflict.
+	mut strict := new_schedule(ScheduleConfig{
+		max_systems:     4
+		conflict_policy: .reject_undeclared_conflict
+	}) or { panic('new_schedule strict') }
+	defer {
+		strict.destroy()
+	}
+	strict.add_system(SystemSpec{
+		name:   'sys_a'
+		writes: writes_pos
+		run_fn: sys_noop
+	}) or { panic('add a') }
+	strict.add_system(SystemSpec{
+		name:   'sys_b'
+		run_fn: sys_noop
+	}) or { panic('add b') }
+	strict.add_system(SystemSpec{
+		name:   'sys_c'
+		writes: writes_pos
+		after:  after_b
+		run_fn: sys_noop
+	}) or { panic('add c') }
+	if mut p := strict.compile() {
+		p.destroy()
+		assert false, 'unordered cross-level write conflict must be rejected under strict policy'
+	} else {
+		assert errors.code_of(err) == err_access_conflict
+		errors.destroy_error(err)
+	}
+
+	// Adding an explicit dependency edge sys_c after sys_a resolves the conflict cleanly.
+	mut ordered := new_schedule(ScheduleConfig{
+		max_systems:     4
+		conflict_policy: .reject_undeclared_conflict
+	}) or { panic('new_schedule ordered') }
+	defer {
+		ordered.destroy()
+	}
+	ordered.add_system(SystemSpec{
+		name:   'sys_a'
+		writes: writes_pos
+		run_fn: sys_noop
+	}) or { panic('add a') }
+	ordered.add_system(SystemSpec{
+		name:   'sys_b'
+		run_fn: sys_noop
+	}) or { panic('add b') }
+	ordered.add_system(SystemSpec{
+		name:   'sys_c'
+		writes: writes_pos
+		after:  after_ba
+		run_fn: sys_noop
+	}) or { panic('add c') }
+	mut plan := ordered.compile() or { panic('ordered strict schedule should compile') }
+	defer {
+		plan.destroy()
+	}
+	assert plan.stage_count() == 2
+
+	// Transitive closure proof: A (writes pos) -> B (no access) -> C (reads/writes pos),
+	// registered in reverse order with duplicate after edges and diamond D -> {B, E} -> C.
+	after_a_dup := ['sys_a', 'sys_a']
+	after_b_e := ['sys_b', 'sys_e']
+	reads_pos := [c_pos]
+	defer {
+		unsafe {
+			(&array(&after_a_dup)).free()
+			(&array(&after_b_e)).free()
+			(&array(&reads_pos)).free()
+		}
+	}
+	mut trans := new_schedule(ScheduleConfig{
+		max_systems:     6
+		conflict_policy: .reject_undeclared_conflict
+	}) or { panic('new_schedule trans') }
+	defer {
+		trans.destroy()
+	}
+	trans.add_system(SystemSpec{
+		name:   'sys_c'
+		reads:  reads_pos
+		after:  after_b_e
+		run_fn: sys_noop
+	}) or { panic('add c') }
+	trans.add_system(SystemSpec{
+		name:   'sys_e'
+		after:  after_a_dup
+		run_fn: sys_noop
+	}) or { panic('add e') }
+	trans.add_system(SystemSpec{
+		name:   'sys_b'
+		after:  after_a_dup
+		run_fn: sys_noop
+	}) or { panic('add b') }
+	trans.add_system(SystemSpec{
+		name:   'sys_a'
+		writes: writes_pos
+		run_fn: sys_noop
+	}) or { panic('add a') }
+	mut tplan := trans.compile() or { panic('transitive diamond schedule must compile') }
+	defer {
+		tplan.destroy()
+	}
+	assert tplan.stage_count() == 3
+
+	// Cycle + unrelated conflict must report err_cycle_detected.
+	after_x := ['sys_x']
+	after_y := ['sys_y']
+	defer {
+		unsafe {
+			(&array(&after_x)).free()
+			(&array(&after_y)).free()
+		}
+	}
+	mut cyc_conf := new_schedule(ScheduleConfig{
+		max_systems:     6
+		conflict_policy: .reject_undeclared_conflict
+	}) or { panic('new_schedule cyc_conf') }
+	defer {
+		cyc_conf.destroy()
+	}
+	cyc_conf.add_system(SystemSpec{ name: 'c1', writes: writes_pos, run_fn: sys_noop }) or {
+		panic('c1')
+	}
+	cyc_conf.add_system(SystemSpec{ name: 'c2', writes: writes_pos, run_fn: sys_noop }) or {
+		panic('c2')
+	}
+	cyc_conf.add_system(SystemSpec{ name: 'sys_x', after: after_y, run_fn: sys_noop }) or {
+		panic('sys_x')
+	}
+	cyc_conf.add_system(SystemSpec{ name: 'sys_y', after: after_x, run_fn: sys_noop }) or {
+		panic('sys_y')
+	}
+	if mut p := cyc_conf.compile() {
+		p.destroy()
+		assert false, 'cycle must fail'
+	} else {
+		assert errors.code_of(err) == err_cycle_detected
+		errors.destroy_error(err)
+	}
+
+	// ADV2-09: 65-system strict chain exercises cross-word (word 0 -> word 1) bitset propagation.
+	mut chain65 := new_schedule(ScheduleConfig{
+		max_systems:     65
+		conflict_policy: .reject_undeclared_conflict
+	}) or { panic('new_schedule chain65') }
+	defer {
+		chain65.destroy()
+	}
+	names65 := ['s00', 's01', 's02', 's03', 's04', 's05', 's06', 's07', 's08', 's09', 's10', 's11',
+		's12', 's13', 's14', 's15', 's16', 's17', 's18', 's19', 's20', 's21', 's22', 's23', 's24',
+		's25', 's26', 's27', 's28', 's29', 's30', 's31', 's32', 's33', 's34', 's35', 's36', 's37',
+		's38', 's39', 's40', 's41', 's42', 's43', 's44', 's45', 's46', 's47', 's48', 's49', 's50',
+		's51', 's52', 's53', 's54', 's55', 's56', 's57', 's58', 's59', 's60', 's61', 's62', 's63',
+		's64']
+	defer {
+		unsafe { (&array(&names65)).free() }
+	}
+	mut one_dep := ['s00']
+	defer {
+		unsafe { (&array(&one_dep)).free() }
+	}
+	for i := 0; i < 65; i++ {
+		if i > 0 {
+			one_dep[0] = names65[i - 1]
+		}
+		deps := if i == 0 { []string{} } else { one_dep }
+		if i == 0 || i == 64 {
+			chain65.add_system(SystemSpec{
+				name:   names65[i]
+				writes: writes_pos
+				after:  deps
+				run_fn: sys_noop
+			}) or { panic('add chain65 endpoint') }
+		} else {
+			chain65.add_system(SystemSpec{
+				name:   names65[i]
+				after:  deps
+				run_fn: sys_noop
+			}) or { panic('add chain65 mid') }
+		}
+	}
+	mut p65 := chain65.compile() or { panic('65-system transitive chain must compile') }
+	defer {
+		p65.destroy()
+	}
+	assert p65.stage_count() == 65
+}

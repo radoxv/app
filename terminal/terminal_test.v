@@ -1007,3 +1007,110 @@ fn test_screen_color_rle_wide_combining_last_col_and_atomicity() {
 	assert !r_nc.color_emitted
 	assert unsafe { tos(dst.data, r_nc.bytes_written) } == '0,0:h\n0,1:i\n'
 }
+
+fn test_cli_invalid_int_flag_zero_leaks_and_usage_error() ! {
+	mut cli := new_cli(CliConfig{
+		app_name:         'demo'
+		app_version:      '0.4.0'
+		max_commands:     4
+		max_args:         16
+		max_output_bytes: 1024
+		caps:             default_test_caps()
+	})!
+	defer {
+		cli.destroy()
+	}
+	flags := [
+		FlagSpec{
+			name:  'count'
+			short: `c`
+			kind:  .flag_int
+		},
+	]
+	defer {
+		unsafe { (&array(&flags)).free() }
+	}
+	cli.add_command(CommandSpec{
+		name:    'run'
+		summary: 'run'
+		flags:   flags
+		handler: cli_ok_handler
+	})!
+
+	a1 := ['run', '--count=notanint']
+	a2 := ['run', '--count', 'notanint']
+	a3 := ['run', '-c', 'notanint']
+	bad_cases := [a1, a2, a3]
+	defer {
+		unsafe {
+			(&array(&bad_cases)).free()
+			(&array(&a1)).free()
+			(&array(&a2)).free()
+			(&array(&a3)).free()
+		}
+	}
+	for bad in bad_cases {
+		if mut p := cli.parse(bad) {
+			p.destroy()
+			assert false, 'invalid int flag must fail'
+		} else {
+			assert errors.code_of(err) == err_invalid_input
+			errors.destroy_error(err)
+		}
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut out := cli.run(mut ctx, a1)!
+	defer {
+		out.destroy()
+	}
+	assert out.exit_code == exit_usage
+	assert out.stdout.len == 0
+	assert out.stderr.len > 0
+}
+
+fn test_screen_set_cell_surrogate_emits_valid_utf8() ! {
+	// Verify exact replacement cardinality on surrogate endpoints and out-of-range values in NO_COLOR mode.
+	mut nc := new_screen(ScreenConfig{
+		width:           4
+		height:          1
+		caps:            TerminalCaps{
+			...default_test_caps()
+			no_color_env: true
+		}
+		max_frame_bytes: 256
+	})!
+	defer {
+		nc.destroy()
+	}
+	nc.set_cell(0, 0, Cell{ rune_val: u32(0xd800), width: 1 })!
+	nc.set_cell(1, 0, Cell{ rune_val: u32(0xdfff), width: 1 })!
+	nc.set_cell(2, 0, Cell{ rune_val: u32(0x110000), width: 1 })!
+	nc.set_cell(3, 0, Cell{ rune_val: max_u32, width: 1 })!
+	mut dst := []u8{len: 256}
+	defer {
+		unsafe { dst.free() }
+	}
+	rep := nc.draw_diff_into(mut dst)!
+	assert rep.changed_cells == 4
+	_ = text.view_bytes(dst[..rep.bytes_written])!
+	assert unsafe { tos(dst.data, rep.bytes_written) } == '0,0:?\n0,1:?\n0,2:?\n0,3:?\n'
+
+	// Verify boundary valid scalar values encode as valid UTF-8 in append_utf8_cp.
+	mut valid_buf := []u8{cap: 64}
+	unsafe { valid_buf.flags.set(.noslices) }
+	defer {
+		unsafe { valid_buf.free() }
+	}
+	boundary_cps := [u32(0x007f), 0x0080, 0x07ff, 0x0800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff]
+	defer {
+		unsafe { boundary_cps.free() }
+	}
+	for cp in boundary_cps {
+		append_utf8_cp(mut valid_buf, cp)
+	}
+	_ = text.view_bytes(valid_buf)!
+	assert valid_buf.len == 1 + 2 + 2 + 3 + 3 + 3 + 3 + 4 + 4
+}

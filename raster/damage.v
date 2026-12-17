@@ -319,6 +319,7 @@ mut:
 	committed_frames   u64
 	invalidated        bool
 	pending_delta      memory.Buffer[ui.Rect]
+	candidate_delta    memory.Buffer[ui.Rect]
 	pending_delta_len  int
 	pending_delta_full bool
 	pending_revision   u64
@@ -363,8 +364,17 @@ pub fn new_damage_tracker(cfg DamageConfig) !DamageTracker {
 		history_rects.destroy()
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'damage pending_delta allocation failed')
 	}
+	mut candidate_delta := memory.buffer[ui.Rect](cfg.max_raw_rects) or {
+		errors.destroy_error(err)
+		pending_delta.destroy()
+		history_full.destroy()
+		history_counts.destroy()
+		history_rects.destroy()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'damage candidate_delta allocation failed')
+	}
 	mut split_pool := memory.buffer[ui.Rect](cfg.max_split_rects) or {
 		errors.destroy_error(err)
+		candidate_delta.destroy()
 		pending_delta.destroy()
 		history_full.destroy()
 		history_counts.destroy()
@@ -374,6 +384,7 @@ pub fn new_damage_tracker(cfg DamageConfig) !DamageTracker {
 	work_queue := memory.buffer[ui.Rect](work_total) or {
 		errors.destroy_error(err)
 		split_pool.destroy()
+		candidate_delta.destroy()
 		pending_delta.destroy()
 		history_full.destroy()
 		history_counts.destroy()
@@ -389,6 +400,7 @@ pub fn new_damage_tracker(cfg DamageConfig) !DamageTracker {
 		committed_frames:   0
 		invalidated:        true
 		pending_delta:      pending_delta
+		candidate_delta:    candidate_delta
 		pending_delta_len:  0
 		pending_delta_full: true
 		pending_revision:   0
@@ -401,7 +413,9 @@ pub fn new_damage_tracker(cfg DamageConfig) !DamageTracker {
 
 // is_valid reports whether t owns live pools.
 pub fn (t &DamageTracker) is_valid() bool {
-	return t.initialized && t.history_rects.is_valid() && t.split_pool.is_valid()
+	return t.initialized && t.history_rects.is_valid() && t.history_counts.is_valid()
+		&& t.history_full.is_valid() && t.pending_delta.is_valid()
+		&& t.candidate_delta.is_valid() && t.split_pool.is_valid() && t.work_queue.is_valid()
 }
 
 // config returns the current DamageConfig (reflecting any resize()).
@@ -454,12 +468,13 @@ pub fn (mut t DamageTracker) resize(new_viewport ui.Rect) ! {
 	}
 }
 
-fn (mut t DamageTracker) append_pending_rect(r ui.Rect) bool {
+fn (mut t DamageTracker) append_candidate_rect(r ui.Rect, mut cand_len &int) bool {
 	if r.width <= 0 || r.height <= 0 {
 		return true
 	}
-	for i := 0; i < t.pending_delta_len; i++ {
-		existing := t.pending_delta.at(i) or {
+	cur_len := unsafe { *cand_len }
+	for i := 0; i < cur_len; i++ {
+		existing := t.candidate_delta.at(i) or {
 			errors.destroy_error(err)
 			return false
 		}
@@ -467,37 +482,39 @@ fn (mut t DamageTracker) append_pending_rect(r ui.Rect) bool {
 			return true
 		}
 	}
-	if t.pending_delta_len >= t.cfg.max_raw_rects {
+	if cur_len >= t.cfg.max_raw_rects {
 		return false
 	}
-	t.pending_delta.set(t.pending_delta_len, r) or {
+	t.candidate_delta.set(cur_len, r) or {
 		errors.destroy_error(err)
 		return false
 	}
-	t.pending_delta_len++
-	return true
-}
-
-fn (mut t DamageTracker) record_item_bounds(item PaintBounds) bool {
-	if vb := visual_bounds_in_viewport(item, t.cfg.viewport) {
-		return t.append_pending_rect(vb)
+	unsafe {
+		*cand_len = cur_len + 1
 	}
 	return true
 }
 
-fn (mut t DamageTracker) compute_current_delta(prev []PaintBounds, next []PaintBounds) bool {
-	t.pending_delta_len = 0
+fn (mut t DamageTracker) record_candidate_item_bounds(item PaintBounds, mut cand_len &int) bool {
+	if vb := visual_bounds_in_viewport(item, t.cfg.viewport) {
+		return t.append_candidate_rect(vb, mut cand_len)
+	}
+	return true
+}
+
+fn (mut t DamageTracker) compute_current_delta(prev []PaintBounds, next []PaintBounds) (int, bool) {
+	mut cand_len := 0
 	if prev.len == next.len {
 		for i := 0; i < prev.len; i++ {
 			if !paint_bounds_differs(prev[i], next[i]) {
 				continue
 			}
-			if !t.record_item_bounds(prev[i]) || !t.record_item_bounds(next[i]) {
-				t.pending_delta_len = 0
-				return true
+			if !t.record_candidate_item_bounds(prev[i], mut &cand_len)
+				|| !t.record_candidate_item_bounds(next[i], mut &cand_len) {
+				return 0, true
 			}
 		}
-		return false
+		return cand_len, false
 	}
 	min_len := if prev.len < next.len { prev.len } else { next.len }
 	mut prefix := 0
@@ -510,18 +527,29 @@ fn (mut t DamageTracker) compute_current_delta(prev []PaintBounds, next []PaintB
 		suffix++
 	}
 	for i := prefix; i < prev.len - suffix; i++ {
-		if !t.record_item_bounds(prev[i]) {
-			t.pending_delta_len = 0
-			return true
+		if !t.record_candidate_item_bounds(prev[i], mut &cand_len) {
+			return 0, true
 		}
 	}
 	for j := prefix; j < next.len - suffix; j++ {
-		if !t.record_item_bounds(next[j]) {
-			t.pending_delta_len = 0
-			return true
+		if !t.record_candidate_item_bounds(next[j], mut &cand_len) {
+			return 0, true
 		}
 	}
-	return false
+	return cand_len, false
+}
+
+fn (mut t DamageTracker) publish_candidate_pending(cand_len int, cand_full bool, revision u64) ! {
+	if !cand_full {
+		for i := 0; i < cand_len; i++ {
+			r := t.candidate_delta.at(i)!
+			t.pending_delta.set(i, r)!
+		}
+	}
+	t.pending_delta_len = if cand_full { 0 } else { cand_len }
+	t.pending_delta_full = cand_full
+	t.pending_revision = revision
+	t.has_pending = true
 }
 
 fn merge_adjacent_in_buf(mut pool memory.Buffer[ui.Rect], n_in int) int {
@@ -824,6 +852,8 @@ fn (mut t DamageTracker) insert_disjoint_bounded(n_in int, r ui.Rect) (int, bool
 // frame delta D_t and historical deltas D_{t-1} .. D_{t-(buffer_age-1)} directly into dst
 // with zero steady-state allocations. Does NOT commit history; call commit_presented() after
 // a successful present (or invalidate() on failure). On fallback to full_redraw, dst is untouched.
+// On error, dst and any previously staged pending plan remain untouched; callers falling back
+// to an untracked full redraw after an error should call invalidate() instead of commit_presented().
 pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []PaintBounds, next []PaintBounds, mut dst []ui.Rect) !DamageSummary {
 	if !t.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized damage tracker')
@@ -838,20 +868,17 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 		return errors.new_literal(err_damage_invalid, .invalid_input, 'buffer_age must be non-negative')
 	}
 
-	// Compute current frame delta D_t (prev -> next) without touching committed history yet.
+	// Compute current frame delta D_t (prev -> next) into candidate_delta without mutating pending state.
+	mut cand_len := 0
 	mut current_delta_full := t.invalidated
 	if !current_delta_full {
-		current_delta_full = t.compute_current_delta(prev, next)
-	} else {
-		t.pending_delta_len = 0
+		cand_len, current_delta_full = t.compute_current_delta(prev, next)
 	}
-	t.pending_delta_full = current_delta_full
-	t.pending_revision = ctx.revision
-	t.has_pending = true
 
 	// Check whether backbuffer age and target preconditions allow partial damage.
 	if !ctx.target_valid || !ctx.clear_opaque || current_delta_full || ctx.buffer_age < 1
 		|| ctx.buffer_age > t.cfg.history_depth || u64(ctx.buffer_age - 1) > t.committed_frames {
+		t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 		return DamageSummary{
 			full_redraw: true
 			empty:       false
@@ -867,6 +894,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 		slot := (t.head - j + h) % h
 		is_full := t.history_full.at(slot) or {
 			errors.destroy_error(err)
+			t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 			return DamageSummary{
 				full_redraw: true
 				dirty_area:  rect_area_u64(t.cfg.viewport)
@@ -874,6 +902,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 			}
 		}
 		if is_full {
+			t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 			return DamageSummary{
 				full_redraw: true
 				empty:       false
@@ -887,10 +916,11 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 	// Build strict pairwise-disjoint union D_t^(age) >= Union_{j=0..age-1} D_{t-j}.
 	mut pool_len := 0
 	mut overflowed := false
-	for i := 0; i < t.pending_delta_len; i++ {
-		r := t.pending_delta.at(i)!
+	for i := 0; i < cand_len; i++ {
+		r := t.candidate_delta.at(i)!
 		pool_len, overflowed = t.insert_disjoint_bounded(pool_len, r)
 		if overflowed {
+			t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 			return DamageSummary{
 				full_redraw: true
 				empty:       false
@@ -908,6 +938,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 			r := t.history_rects.at(base + i)!
 			pool_len, overflowed = t.insert_disjoint_bounded(pool_len, r)
 			if overflowed {
+				t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 				return DamageSummary{
 					full_redraw: true
 					empty:       false
@@ -920,6 +951,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 	}
 
 	if pool_len == 0 {
+		t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 		return DamageSummary{
 			full_redraw: false
 			empty:       true
@@ -941,6 +973,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 		total_area += rect_area_u64(r)
 	}
 	if total_area == 0 {
+		t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 		return DamageSummary{
 			full_redraw: false
 			empty:       true
@@ -950,6 +983,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 		}
 	}
 	if exceeds_area_permille(total_area, t.cfg.viewport, t.cfg.full_redraw_area_permille) {
+		t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 		return DamageSummary{
 			full_redraw: true
 			empty:       false
@@ -959,7 +993,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 		}
 	}
 	if dst.len < pool_len {
-		t.has_pending = false
+		// Reject atomically without disturbing dst or any previously staged pending plan.
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'destination rect slice shorter than planned damage count')
 	}
 
@@ -978,6 +1012,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 		}
 		t.split_pool.set(j + 1, key)!
 	}
+	t.publish_candidate_pending(cand_len, current_delta_full, ctx.revision)!
 	for i := 0; i < pool_len; i++ {
 		dst[i] = t.split_pool.at(i)!
 	}
@@ -990,7 +1025,7 @@ pub fn (mut t DamageTracker) plan_damage_into(ctx DamageFrameContext, prev []Pai
 	}
 }
 
-// commit_presented commits the pending frame delta produced by the most recent plan_damage_into
+// commit_presented commits the pending frame delta produced by the most recent successful plan_damage_into
 // into the history ring. Call ONLY after the frame has been successfully presented.
 pub fn (mut t DamageTracker) commit_presented() ! {
 	if !t.is_valid() {
@@ -1028,6 +1063,7 @@ pub fn (mut t DamageTracker) destroy() {
 	t.history_counts.destroy()
 	t.history_full.destroy()
 	t.pending_delta.destroy()
+	t.candidate_delta.destroy()
 	t.split_pool.destroy()
 	t.work_queue.destroy()
 	t = DamageTracker{}

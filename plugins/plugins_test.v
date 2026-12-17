@@ -1223,3 +1223,562 @@ fn test_parse_manifest_requested_mounts_valid_and_rejected() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_entry_rule_rejects_non_canonical_scope_prefix() {
+	bad_prefixes := [
+		'/app/../admin',
+		'/app/./work',
+		'/app//work',
+		'/app/a\x00b',
+		'/app/a\\b',
+		'/app/a\nb',
+		'/..',
+		'/.',
+	]
+	defer {
+		unsafe { (&array(&bad_prefixes)).free() }
+	}
+	for p in bad_prefixes {
+		if _ := (EntryRule{
+			entry:          'run'
+			required_right: capabilities.right_exec
+			scope_prefix:   p
+		}).validate()
+		{
+			assert false, 'non-canonical scope_prefix must be rejected'
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_rejected_loads_do_not_exhaust_capability_registry() ! {
+	wall := bclock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual)!
+	mut mc := bclock.new_manual_clock(wall, 1000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut prov_st := TestProviderState{}
+	defer {
+		prov_st.destroy()
+	}
+	hc := ['log']
+	rules := [
+		EntryRule{
+			entry:          'run'
+			required_right: capabilities.right_exec
+			scope_prefix:   '/app/work'
+		},
+	]
+	defer {
+		unsafe {
+			(&array(&hc)).free()
+			(&array(&rules)).free()
+		}
+	}
+	mut cfg := make_test_host_cfg(clk, .test_mock_only, false, hc, rules)
+	cfg = HostConfig{
+		...cfg
+		max_plugins:    2
+		capability_cfg: capabilities.RegistryConfig{
+			max_capabilities:     2
+			max_delegation_depth: 1
+			clock:                clk
+		}
+	}
+	mut h := new_host(cfg, make_mock_provider(&prov_st, false))!
+	defer {
+		h.destroy()
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	art := [u8(1), 2, 3, 4]
+	defer {
+		unsafe { art.free() }
+	}
+	cap := capabilities.CapabilitySpec{
+		scope:           '/app/work'
+		tenant_id:       't1'
+		rights:          capabilities.right_exec
+		expires_at_unix: 1_800_000_000
+	}
+	m1 := make_untrusted_manifest('plug.one', art, hc)
+	_ = h.load_sandboxed(mut ctx, m1, art, cap)!
+
+	// Repeated duplicate loads must fail with err_duplicate_plugin and never burn capability slots.
+	for _ in 0 .. 4 {
+		if _ := h.load_sandboxed(mut ctx, m1, art, cap) {
+			assert false, 'duplicate plugin load must fail'
+		} else {
+			assert errors.code_of(err) == err_duplicate_plugin
+			errors.destroy_error(err)
+		}
+	}
+
+	// Second distinct plugin must still succeed using the remaining capability slot.
+	m2 := make_untrusted_manifest('plug.two', art, hc)
+	_ = h.load_sandboxed(mut ctx, m2, art, cap)!
+
+	// Third distinct plugin must fail with err_limit_exceeded (not err_capability_denied).
+	m3 := make_untrusted_manifest('plug.three', art, hc)
+	if _ := h.load_sandboxed(mut ctx, m3, art, cap) {
+		assert false, 'load beyond max_plugins must fail'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}
+
+struct BarrierUnloadState {
+mut:
+	mtx          &sync.Mutex = unsafe { nil }
+	entered      bool
+	done         bool
+	timed_out    bool
+	allow_finish bool
+	unload_calls int
+}
+
+fn barrier_native_invoke(self voidptr, mut ctx bctx.Context, entry string, input []u8, mut dst []u8) !int {
+	_ = self
+	_ = ctx
+	_ = entry
+	_ = input
+	_ = dst
+	return 0
+}
+
+fn barrier_native_unload(self voidptr) ! {
+	mut st := unsafe { &BarrierUnloadState(self) }
+	st.mtx.lock()
+	st.entered = true
+	st.unload_calls++
+	mut released := false
+	for _ in 0 .. 50_000_000 {
+		if st.allow_finish {
+			released = true
+			break
+		}
+		st.mtx.unlock()
+		st.mtx.lock()
+	}
+	if !released {
+		st.timed_out = true
+	}
+	st.mtx.unlock()
+}
+
+struct UnloadWorkerArgs {
+mut:
+	host   &Host               = unsafe { nil }
+	state  &BarrierUnloadState = unsafe { nil }
+	handle PluginHandle
+	ok     bool
+}
+
+fn unload_worker_fn(mut args UnloadWorkerArgs) {
+	if mut rep := args.host.unload(args.handle) {
+		rep.destroy()
+		args.ok = true
+	} else {
+		errors.destroy_error(err)
+		args.ok = false
+	}
+	args.state.mtx.lock()
+	args.state.done = true
+	args.state.mtx.unlock()
+}
+
+fn test_concurrent_load_during_unload_respects_max_plugins() ! {
+	wall := bclock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual)!
+	mut mc := bclock.new_manual_clock(wall, 1000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut prov_st := TestProviderState{}
+	defer {
+		prov_st.destroy()
+	}
+	hc := ['log']
+	rules := [
+		EntryRule{
+			entry:          'run'
+			required_right: capabilities.right_exec
+			scope_prefix:   '/app/work'
+		},
+	]
+	defer {
+		unsafe {
+			(&array(&hc)).free()
+			(&array(&rules)).free()
+		}
+	}
+	mut cfg := make_test_host_cfg(clk, .test_mock_only, true, hc, rules)
+	cfg = HostConfig{
+		...cfg
+		max_plugins: 1
+	}
+	mut b_mtx := &sync.Mutex{}
+	b_mtx.init()
+	mut bst := &BarrierUnloadState{
+		mtx: b_mtx
+	}
+	defer {
+		b_mtx.destroy()
+		unsafe {
+			free(b_mtx)
+			free(bst)
+		}
+	}
+	mut h := &Host{}
+	h_val := new_host(cfg, make_mock_provider(&prov_st, false))!
+	unsafe {
+		*h = h_val
+	}
+	defer {
+		h.destroy()
+		unsafe { free(h) }
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	art := [u8(9), 8, 7, 6]
+	defer {
+		unsafe { art.free() }
+	}
+	cap := capabilities.CapabilitySpec{
+		scope:           '/app/work'
+		tenant_id:       't1'
+		rights:          capabilities.right_exec
+		expires_at_unix: 1_800_000_000
+	}
+	ack := NativeTrustAck{
+		acknowledged_no_sandbox: true
+		operator_note:           'approved for concurrency test'
+	}
+	nref := NativePluginRef{
+		self:      voidptr(bst)
+		name:      'nat-barrier'
+		invoke_fn: barrier_native_invoke
+		unload_fn: barrier_native_unload
+	}
+	m1 := Manifest{
+		id:              'nat.one'
+		version:         updates.SemVer{ major: 1, minor: 0, patch: 0 }
+		abi:             interop.AbiVersion{ major: 1, minor: 0, patch: 0, layout_hash: 0x1234 }
+		trust:           .trusted_native_explicit
+		artifact_digest: inspect.sha256_bytes(art)
+		required_rights: capabilities.right_exec
+	}
+	h1 := h.load_trusted_native(mut ctx, m1, art, ack, nref, cap)!
+
+	mut wargs := &UnloadWorkerArgs{
+		host:   h
+		state:  bst
+		handle: h1
+	}
+	defer {
+		unsafe { free(wargs) }
+	}
+	t := spawn unload_worker_fn(mut wargs)
+	mut entered := false
+	mut premature_done := false
+	for _ in 0 .. 10_000_000 {
+		b_mtx.lock()
+		entered = bst.entered
+		premature_done = bst.done
+		b_mtx.unlock()
+		if entered || premature_done {
+			break
+		}
+	}
+
+	// Capture state and concurrent load outcome before asserting so worker is always released and joined.
+	mid_state := h.plugin_state(h1)
+	m2 := Manifest{
+		...m1
+		id: 'nat.two'
+	}
+	mut load_succeeded := false
+	mut load_err_code := 0
+	if entered && !premature_done {
+		if _ := h.load_trusted_native(mut ctx, m2, art, ack, nref, cap) {
+			load_succeeded = true
+		} else {
+			load_err_code = errors.code_of(err)
+			errors.destroy_error(err)
+		}
+	}
+
+	b_mtx.lock()
+	bst.allow_finish = true
+	b_mtx.unlock()
+	t.wait()
+
+	assert entered && !premature_done
+	assert !bst.timed_out
+	assert mid_state == .unloading
+	assert !load_succeeded
+	assert load_err_code == err_limit_exceeded
+	assert wargs.ok
+	assert bst.unload_calls == 1
+
+	// Once unload completes, slot 0 is reclaimed and loading m2 succeeds without growing h.plugins.
+	h2 := h.load_trusted_native(mut ctx, m2, art, ack, nref, cap)!
+	assert h2.slot_id() == 0
+}
+
+fn test_failed_admission_on_reused_slot_preserves_unloaded_handle_state() ! {
+	wall := bclock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual)!
+	mut mc := bclock.new_manual_clock(wall, 1000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut prov_st := TestProviderState{}
+	defer {
+		prov_st.destroy()
+	}
+	hc := ['log']
+	rules := [
+		EntryRule{
+			entry:          'run'
+			required_right: capabilities.right_exec
+			scope_prefix:   '/app/work'
+		},
+	]
+	defer {
+		unsafe {
+			(&array(&hc)).free()
+			(&array(&rules)).free()
+		}
+	}
+	mut cfg := make_test_host_cfg(clk, .test_mock_only, false, hc, rules)
+	cfg = HostConfig{
+		...cfg
+		max_plugins:    1
+		capability_cfg: capabilities.RegistryConfig{
+			max_capabilities:     1
+			max_delegation_depth: 1
+			clock:                clk
+		}
+	}
+	mut h := new_host(cfg, make_mock_provider(&prov_st, false))!
+	defer {
+		h.destroy()
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	art := [u8(1), 2, 3]
+	defer {
+		unsafe { art.free() }
+	}
+	cap := capabilities.CapabilitySpec{
+		scope:           '/app/work'
+		tenant_id:       't1'
+		rights:          capabilities.right_exec
+		expires_at_unix: 1_800_000_000
+	}
+	m1 := make_untrusted_manifest('plug.first', art, hc)
+	h1 := h.load_sandboxed(mut ctx, m1, art, cap)!
+	mut urep := h.unload(h1)!
+	urep.destroy()
+	assert h.plugin_state(h1) == .unloaded
+
+	// Registry has max_capabilities=1 (exhausted); loading plug.second fails during issue_root
+	// and must roll back slot 0 without clobbering h1's unloaded generation/state.
+	m2 := make_untrusted_manifest('plug.second', art, hc)
+	if _ := h.load_sandboxed(mut ctx, m2, art, cap) {
+		assert false, 'exhausted capability registry must reject load'
+	} else {
+		assert errors.code_of(err) == err_capability_denied
+		errors.destroy_error(err)
+	}
+	assert h.plugin_state(h1) == .unloaded
+	inp := [u8(5)]
+	defer {
+		unsafe { inp.free() }
+	}
+	if mut cr := h.call(mut ctx, h1, 'run', '/app/work/1', inp) {
+		cr.destroy()
+		assert false, 'unloaded handle must remain unloaded after failed reuse'
+	} else {
+		assert errors.code_of(err) == err_plugin_unloaded
+		errors.destroy_error(err)
+	}
+}
+
+struct ConcurrentReentrantClockState {
+mut:
+	mtx   &sync.Mutex = unsafe { nil }
+	host  &Host       = unsafe { nil }
+	hits  int
+	ready bool
+}
+
+fn concurrent_reentrant_clock_wall(data voidptr) !bclock.Timestamp {
+	mut st := unsafe { &ConcurrentReentrantClockState(data) }
+	st.mtx.lock()
+	h := st.host
+	ready := st.ready
+	st.mtx.unlock()
+	if ready && h != unsafe { nil } && h.is_valid() {
+		_ = h.loaded_count()
+		st.mtx.lock()
+		st.hits++
+		st.mtx.unlock()
+	}
+	return bclock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual)
+}
+
+struct ReentrantCallWorkerArgs {
+mut:
+	host   &Host = unsafe { nil }
+	handle PluginHandle
+	ok     bool
+}
+
+fn reentrant_call_worker(mut args ReentrantCallWorkerArgs) {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	inp := [u8(7)]
+	defer {
+		unsafe { inp.free() }
+	}
+	for _ in 0 .. 24 {
+		mut res := args.host.call(mut ctx, args.handle, 'run', '/app/work/1', inp) or {
+			errors.destroy_error(err)
+			args.ok = false
+			return
+		}
+		res.destroy()
+	}
+	args.ok = true
+}
+
+fn test_reentrant_clock_concurrent_call_and_load_no_deadlock_tsan() ! {
+	mut clk_mtx := &sync.Mutex{}
+	clk_mtx.init()
+	mut clk_st := &ConcurrentReentrantClockState{
+		mtx: clk_mtx
+	}
+	defer {
+		clk_mtx.destroy()
+		unsafe {
+			free(clk_mtx)
+			free(clk_st)
+		}
+	}
+	clk := observe.custom_clock_ref(concurrent_reentrant_clock_wall, clk_st, bctx.system_monotonic_source())!
+	mut prov_mtx := &sync.Mutex{}
+	prov_mtx.init()
+	mut st := &TestProviderState{
+		mtx:          prov_mtx
+		return_bytes: [u8(42)]
+	}
+	defer {
+		st.destroy()
+		unsafe { free(st) }
+	}
+	hc := ['log']
+	rules := [
+		EntryRule{
+			entry:          'run'
+			required_right: capabilities.right_exec
+			scope_prefix:   '/app/work'
+		},
+	]
+	defer {
+		unsafe {
+			(&array(&hc)).free()
+			(&array(&rules)).free()
+		}
+	}
+	mut cfg := make_test_host_cfg(clk, .test_mock_only, false, hc, rules)
+	cfg = HostConfig{
+		...cfg
+		max_plugins:    4
+		capability_cfg: capabilities.RegistryConfig{
+			max_capabilities:     64
+			max_delegation_depth: 1
+			clock:                clk
+		}
+	}
+	mut h := &Host{}
+	h_val := new_host(cfg, make_mock_provider(st, false))!
+	unsafe {
+		*h = h_val
+	}
+	defer {
+		clk_mtx.lock()
+		clk_st.ready = false
+		clk_st.host = unsafe { nil }
+		clk_mtx.unlock()
+		h.destroy()
+		unsafe { free(h) }
+	}
+	clk_mtx.lock()
+	clk_st.host = h
+	clk_st.ready = true
+	clk_mtx.unlock()
+
+	art := [u8(3), 4, 5]
+	defer {
+		unsafe { art.free() }
+	}
+	cap := capabilities.CapabilitySpec{
+		scope:           '/app/work'
+		tenant_id:       't1'
+		rights:          capabilities.right_exec
+		expires_at_unix: 4_102_444_800
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	m1 := make_untrusted_manifest('plug.caller', art, hc)
+	h1 := h.load_sandboxed(mut ctx, m1, art, cap)!
+
+	// Concurrently execute call() (caps.mtx -> clock -> h.loaded_count() -> h.mtx)
+	// alongside load_sandboxed()/unload() (two-phase reservation: never holds h.mtx over caps.mtx).
+	mut cargs := &ReentrantCallWorkerArgs{
+		host:   h
+		handle: h1
+	}
+	defer {
+		unsafe { free(cargs) }
+	}
+	t := spawn reentrant_call_worker(mut cargs)
+	m2 := make_untrusted_manifest('plug.loader', art, hc)
+	mut loop_err := 0
+	for _ in 0 .. 16 {
+		h2 := h.load_sandboxed(mut ctx, m2, art, cap) or {
+			loop_err = errors.code_of(err)
+			errors.destroy_error(err)
+			break
+		}
+		mut urep := h.unload(h2) or {
+			loop_err = errors.code_of(err)
+			errors.destroy_error(err)
+			break
+		}
+		urep.destroy()
+	}
+	t.wait()
+	assert loop_err == 0
+	assert cargs.ok
+	clk_mtx.lock()
+	hits := clk_st.hits
+	clk_mtx.unlock()
+	assert hits >= 24
+}

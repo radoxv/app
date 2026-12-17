@@ -597,3 +597,141 @@ fn test_damage_resize_forces_full_redraw_then_recovers() ! {
 	assert s_idle.rect_count == 0
 	dt.commit_presented()!
 }
+
+fn test_damage_undersized_dst_preserves_prior_pending_plan() ! {
+	mut dt := new_damage_tracker(DamageConfig{
+		viewport:                  ui.Rect{ x: 0, y: 0, width: 100, height: 100 }
+		history_depth:             2
+		max_raw_rects:             8
+		max_split_rects:           8
+		max_output_rects:          4
+		full_redraw_area_permille: 600
+	})!
+	defer {
+		dt.destroy()
+	}
+	mut f0 := []PaintBounds{len: 1}
+	mut f1 := []PaintBounds{len: 1}
+	mut f2 := []PaintBounds{len: 1}
+	unsafe {
+		f0.flags.set(.noslices)
+		f1.flags.set(.noslices)
+		f2.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			f0.free()
+			f1.free()
+			f2.free()
+		}
+	}
+	f0[0] = PaintBounds{
+		rect:         ui.Rect{ x: 5, y: 5, width: 10, height: 10 }
+		style_digest: 1
+	}
+	f1[0] = PaintBounds{
+		rect:         ui.Rect{ x: 25, y: 5, width: 10, height: 10 }
+		style_digest: 2
+	}
+	f2[0] = PaintBounds{
+		rect:         ui.Rect{ x: 45, y: 5, width: 10, height: 10 }
+		style_digest: 3
+	}
+	mut dst := []ui.Rect{len: 4}
+	unsafe { dst.flags.set(.noslices) }
+	defer {
+		unsafe { dst.free() }
+	}
+	// Seed history with an initial committed full frame.
+	_ = dt.plan_damage_into(DamageFrameContext{
+		buffer_age:   0
+		target_valid: true
+		clear_opaque: true
+		revision:     1
+	}, f0, f0, mut dst)!
+	dt.commit_presented()!
+
+	// Stage valid partial damage plan for f0 -> f1 (2 rects).
+	s1 := dt.plan_damage_into(DamageFrameContext{
+		buffer_age:   1
+		target_valid: true
+		clear_opaque: true
+		revision:     2
+	}, f0, f1, mut dst)!
+	assert !s1.full_redraw && s1.rect_count == 2
+
+	// Rejected call with undersized dst (len 1 < 2) must be error-atomic: leave sentinel dst and pending plan intact.
+	sentinel := ui.Rect{
+		x:      77
+		y:      88
+		width:  9
+		height: 11
+	}
+	mut tiny := []ui.Rect{len: 1, init: sentinel}
+	unsafe { tiny.flags.set(.noslices) }
+	defer {
+		unsafe { tiny.free() }
+	}
+	if _ := dt.plan_damage_into(DamageFrameContext{
+		buffer_age:   1
+		target_valid: true
+		clear_opaque: true
+		revision:     3
+	}, f1, f2, mut tiny)
+	{
+		assert false, 'undersized dst must fail with err_limit_exceeded'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert tiny[0] == sentinel
+
+	// Zero-length dst must also fail atomically for nonempty partial damage without disturbing pending state.
+	mut zero_dst := []ui.Rect{}
+	if _ := dt.plan_damage_into(DamageFrameContext{
+		buffer_age:   1
+		target_valid: true
+		clear_opaque: true
+		revision:     3
+	}, f1, f2, mut zero_dst)
+	{
+		assert false, 'zero-length dst must fail on nonempty partial damage'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Previously staged valid plan for f0 -> f1 must still commit cleanly and remain intact in history!
+	dt.commit_presented()!
+	assert dt.committed_count() == 2
+
+	// Next frame with age=2 must include f0 -> f1's committed rects (2 rects covering x=5 and x=25), NOT f1 -> f2!
+	s_check := dt.plan_damage_into(DamageFrameContext{
+		buffer_age:   2
+		target_valid: true
+		clear_opaque: true
+		revision:     4
+	}, f1, f1, mut dst)!
+	assert !s_check.full_redraw && s_check.rect_count == 2
+	assert dst[0].x == 4 && dst[1].x == 24
+	dt.commit_presented()!
+
+	// Zero-length dst succeeds cleanly for empty damage and for full-redraw fallback.
+	s_empty := dt.plan_damage_into(DamageFrameContext{
+		buffer_age:   1
+		target_valid: true
+		clear_opaque: true
+		revision:     5
+	}, f1, f1, mut zero_dst)!
+	assert !s_empty.full_redraw && s_empty.empty && s_empty.rect_count == 0
+	dt.commit_presented()!
+
+	s_full := dt.plan_damage_into(DamageFrameContext{
+		buffer_age:   0
+		target_valid: true
+		clear_opaque: true
+		revision:     6
+	}, f1, f2, mut zero_dst)!
+	assert s_full.full_redraw && !s_full.empty && s_full.rect_count == 0
+	dt.commit_presented()!
+}
