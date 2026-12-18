@@ -215,3 +215,7 @@ All notable changes to `radoxv/app` are documented in this file.
   plugins, `EntryRule`-bound per-call `security.capabilities` enforcement
   outside the host lock, and terminal cascading revocation on `unload()`
   (`uses_dlopen_as_sandbox() == false`).
+
+## [Unreleased]
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
