@@ -4,6 +4,8 @@ All notable changes to `radoxv/app` are documented in this file.
 
 ## [Unreleased]
 
+- Require 65% line coverage per executable library source file in Linux CI.
+
 ## 0.4.2
 
 - Adopt vlint 0.5.4 and DRIFT 0.19.0, and remove temporary heap buffers from terminal output and streaming resampling.
