@@ -2,6 +2,15 @@
 
 All notable changes to `radoxv/app` are documented in this file.
 
+## [Unreleased]
+
+## 0.4.2
+
+- Adopt vlint 0.5.4 and DRIFT 0.19.0, and remove temporary heap buffers from terminal output and streaming resampling.
+
+- **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.3 (storage), v0.4.2 (bench), v0.5.0 (inspect).
+
 ## 0.4.1
 - Hardening fixes across `app`, `app.plugins`, `app.terminal`, `app.ecs`,
   `app.ui`, and `app.raster`:
@@ -215,10 +224,3 @@ All notable changes to `radoxv/app` are documented in this file.
   plugins, `EntryRule`-bound per-call `security.capabilities` enforcement
   outside the host lock, and terminal cascading revocation on `unload()`
   (`uses_dlopen_as_sandbox() == false`).
-
-## [Unreleased]
-
-- Adopt vlint 0.5.4 and DRIFT 0.19.0, and remove temporary heap buffers from terminal output and streaming resampling.
-
-- **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
-- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
