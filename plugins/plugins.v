@@ -265,7 +265,8 @@ fn free_manifest_parts(id_str string, mut hostcalls []string, mut mounts []sandb
 	}
 }
 
-fn parse_manifest_root_into(root json.JsonView, mut out Manifest) ! {
+// The output owns the variable-length lists decoded from the manifest.
+fn decode_owned_manifest(root json.JsonView, mut out Manifest) ! {
 	if root.kind() != .object_val {
 		return errors.new_literal(err_invalid_manifest, .invalid_input, 'manifest json root must be object')
 	}
@@ -532,7 +533,7 @@ fn parse_manifest_into(json_bytes []u8, max_bytes u64, mut out Manifest) ! {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_manifest, .invalid_input, 'missing manifest json root')
 	}
-	parse_manifest_root_into(root, mut out)!
+	decode_owned_manifest(root, mut out)!
 }
 
 // parse_manifest parses and validates a bounded RFC 8259 JSON plugin manifest (rejecting duplicate keys).

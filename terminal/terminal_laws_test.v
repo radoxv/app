@@ -417,6 +417,12 @@ fn (mut em LawAnsiEmulator) apply_stream(stream []u8) ! {
 	}
 }
 
+fn append_u64_buf(mut out []u8, value u64) {
+	mut digits := value.str()
+	append_str_buf(mut out, digits)
+	unsafe { digits.free() }
+}
+
 // Reference uncompressed HEAD ANSI emitter (per-cell CUP + full SGR + reset) for differential oracle.
 fn emit_uncompressed_ansi_diff(scr &Screen) []u8 {
 	mut out := []u8{cap: 512}

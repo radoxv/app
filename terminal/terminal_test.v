@@ -431,6 +431,39 @@ fn test_progress_silent_and_rate_limited() {
 	}
 }
 
+fn append_utf8_cp(mut buf []u8, cp u32) {
+	mut scratch := [4]u8{}
+	mut writer := OutputWriter{
+		dst: unsafe { &scratch[0] }
+	}
+	writer.utf8(cp)
+	append_bytes_buf(mut buf, &scratch[0], writer.len)
+}
+
+fn test_table_truncation_preserves_left_to_right_ties() {
+	mut tbl := new_table(TableConfig{
+		max_columns: 3
+		max_rows:    1
+		truncate:    .ellipsis
+		output:      .human_text
+	})!
+	defer { tbl.destroy() }
+	headers := ['a', 'b', 'c']
+	row := ['abcde', 'fghij', 'klmno']
+	defer {
+		unsafe {
+			(&array(&headers)).free()
+			(&array(&row)).free()
+		}
+	}
+	tbl.set_headers(headers)!
+	tbl.add_row(row)!
+	mut dst := []u8{len: 36, init: `!`}
+	defer { unsafe { dst.free() } }
+	n := tbl.render_into(mut dst, 17)!
+	assert unsafe { tos(dst.data, n) } == 'a     b     c    \na...  f...  klmno\n'
+}
+
 fn test_screen_grapheme_preservation_and_zwj_width() {
 	assert display_width('\u200d')! == 0
 	assert display_width('a\u200db')! == 2
@@ -461,6 +494,12 @@ fn test_screen_grapheme_preservation_and_zwj_width() {
 	assert d1.changed_cells == 1
 	out1 := unsafe { tos(dst.data, d1.bytes_written) }
 	assert out1.contains('e\u0301')
+	scr.write_text(0, 0, 'a\u0300', 1, 0, 0)!
+	scr.write_text(0, 0, 'i\u0301', 1, 0, 0)!
+	replaced := scr.draw_diff_into(mut dst)!
+	assert replaced.changed_cells == 1
+	assert unsafe { tos(dst.data, replaced.bytes_written) }.contains('i\u0301')
+	assert scr.draw_diff_into(mut dst)!.bytes_written == 0
 
 	// Wide cell followed by overwriting its continuation half clears the orphaned wide left cell.
 	scr.write_text(2, 0, '日', 1, 0, 0)!
