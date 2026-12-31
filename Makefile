@@ -17,7 +17,12 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check check-ci package clean
+COVERAGE_FILES := app.v documents/diff.v documents/documents.v ecs/ecs.v ecs/query_cache.v \
+	media/media.v media/resampler.v plugins/plugins.v raster/adapter.v raster/damage.v \
+	raster/raster.v raster/surface.v raster/tile_damage.v terminal/terminal.v \
+	ui/color.v ui/ime.v ui/motion_math.v ui/ui.v
+
+.PHONY: vmod-shim test coverage fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check check-ci package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -25,6 +30,15 @@ vmod-shim:
 
 test: vmod-shim
 	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/test.py
+
+coverage: vmod-shim
+	rm -rf -- .build/cover
+	mkdir -p .build/cover
+	VMODULES='$(VMODULES_PATH)' '$(V)' -coverage .build/cover test ./*_test.v $(MODULE_DIRS)
+	'$(V)' cover --json .build/cover/report.json .build/cover
+	@expected=(); for file in $(COVERAGE_FILES); do \
+		path=$$(realpath -e -- "$$file"); expected+=(--expect "$$path"); \
+	done; python3 tools/check_v_coverage.py .build/cover/report.json --fail-under 65 "$${expected[@]}"
 
 fmt:
 	'$(V)' fmt -verify $(FMT_TARGETS)
