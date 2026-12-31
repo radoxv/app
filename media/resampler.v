@@ -1454,19 +1454,6 @@ pub fn (mut r Resampler) process_f32_into(src []f32, mut dst []f32) !int {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'source and destination audio slices must not overlap')
 	}
 
-	needs_stage := reject_nan && (check_out || r.hist_needs_check || r.first_needs_check)
-	mut stage := if needs_stage && emit_samples > 0 {
-		[]f32{len: emit_samples, cap: emit_samples}
-	} else {
-		[]f32{}
-	}
-	defer {
-		if stage.cap > 0 {
-			unsafe { stage.free() }
-		}
-	}
-	mut target := if needs_stage && emit_samples > 0 { stage } else { dst }
-
 	had_first := r.in_frames_seen > 0
 	ffv := r.first_frame.as_view()!
 	ff_ptr := unsafe { &f64(ffv.raw_ptr()) }
@@ -1492,55 +1479,91 @@ pub fn (mut r Resampler) process_f32_into(src []f32, mut dst []f32) !int {
 
 	mut cur_center := r.cur_center
 	mut cur_phase := r.cur_phase
-	for o := 0; o < emit_frames; o++ {
-		center := i64(cur_center)
-		phase := cur_phase
-		next_p := cur_phase + down
-		cur_center += next_p / up
-		cur_phase = next_p % up
+	// Check risky chunks before committing any sample; ordinary input needs only one pass.
+	mut checking := reject_nan && (check_out || r.hist_needs_check || r.first_needs_check)
+	for {
+		cur_center = r.cur_center
+		cur_phase = r.cur_phase
+		for o := 0; o < emit_frames; o++ {
+			center := i64(cur_center)
+			phase := cur_phase
+			next_p := cur_phase + down
+			cur_center += next_p / up
+			cur_phase = next_p % up
 
-		k0 := center - i64(half) + 1
-		in_chunk := k0 >= base_seen
-		out_base := o * ch
+			k0 := center - i64(half) + 1
+			in_chunk := k0 >= base_seen
+			out_base := o * ch
 
-		if exact {
-			row_off := int(phase) * taps
-			wsum := unsafe { wsum_ptr[int(phase)] }
-			if wsum == 0.0 {
-				for c := 0; c < ch; c++ {
-					target[out_base + c] = 0.0
+			if exact {
+				row_off := int(phase) * taps
+				wsum := unsafe { wsum_ptr[int(phase)] }
+				if wsum == 0.0 {
+					if !checking {
+						for c := 0; c < ch; c++ {
+							dst[out_base + c] = 0.0
+						}
+					}
+					continue
 				}
-				continue
-			}
-			if in_chunk {
-				local_k0 := int(k0 - base_seen)
-				if ch == 1 {
-					mut s0 := 0.0
-					for j := 0; j < taps; j++ {
-						s0 += f64(src[local_k0 + j]) * unsafe { w_ptr[row_off + j] }
+				if in_chunk {
+					local_k0 := int(k0 - base_seen)
+					if ch == 1 {
+						mut s0 := 0.0
+						for j := 0; j < taps; j++ {
+							s0 += f64(src[local_k0 + j]) * unsafe { w_ptr[row_off + j] }
+						}
+						v0 := f32(s0 / wsum)
+						if checking && (math.is_nan(f64(v0)) || math.is_inf(f64(v0), 0)) {
+							return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
+						}
+						if !checking {
+							dst[out_base] = v0
+						}
+					} else if ch == 2 {
+						mut s0 := 0.0
+						mut s1 := 0.0
+						for j := 0; j < taps; j++ {
+							w := unsafe { w_ptr[row_off + j] }
+							idx := (local_k0 + j) * 2
+							s0 += f64(src[idx]) * w
+							s1 += f64(src[idx + 1]) * w
+						}
+						v0 := f32(s0 / wsum)
+						v1 := f32(s1 / wsum)
+						if checking && (math.is_nan(f64(v0)) || math.is_inf(f64(v0), 0)
+							|| math.is_nan(f64(v1)) || math.is_inf(f64(v1), 0)) {
+							return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
+						}
+						if !checking {
+							dst[out_base] = v0
+							dst[out_base + 1] = v1
+						}
+					} else {
+						for c := 0; c < ch; c++ {
+							unsafe {
+								acc_ptr[c] = 0.0
+							}
+						}
+						for j := 0; j < taps; j++ {
+							w := unsafe { w_ptr[row_off + j] }
+							idx := (local_k0 + j) * ch
+							for c := 0; c < ch; c++ {
+								unsafe {
+									acc_ptr[c] += f64(src[idx + c]) * w
+								}
+							}
+						}
+						for c := 0; c < ch; c++ {
+							v := f32(unsafe { acc_ptr[c] } / wsum)
+							if checking && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
+								return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
+							}
+							if !checking {
+								dst[out_base + c] = v
+							}
+						}
 					}
-					v0 := f32(s0 / wsum)
-					if reject_nan && (math.is_nan(f64(v0)) || math.is_inf(f64(v0), 0)) {
-						return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
-					}
-					target[out_base] = v0
-				} else if ch == 2 {
-					mut s0 := 0.0
-					mut s1 := 0.0
-					for j := 0; j < taps; j++ {
-						w := unsafe { w_ptr[row_off + j] }
-						idx := (local_k0 + j) * 2
-						s0 += f64(src[idx]) * w
-						s1 += f64(src[idx + 1]) * w
-					}
-					v0 := f32(s0 / wsum)
-					v1 := f32(s1 / wsum)
-					if reject_nan && (math.is_nan(f64(v0)) || math.is_inf(f64(v0), 0)
-						|| math.is_nan(f64(v1)) || math.is_inf(f64(v1), 0)) {
-						return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
-					}
-					target[out_base] = v0
-					target[out_base + 1] = v1
 				} else {
 					for c := 0; c < ch; c++ {
 						unsafe {
@@ -1549,123 +1572,106 @@ pub fn (mut r Resampler) process_f32_into(src []f32, mut dst []f32) !int {
 					}
 					for j := 0; j < taps; j++ {
 						w := unsafe { w_ptr[row_off + j] }
-						idx := (local_k0 + j) * ch
-						for c := 0; c < ch; c++ {
-							unsafe {
-								acc_ptr[c] += f64(src[idx + c]) * w
+						k := k0 + i64(j)
+						if k < 0 {
+							if had_first {
+								for c := 0; c < ch; c++ {
+									unsafe {
+										acc_ptr[c] += ff_ptr[c] * w
+									}
+								}
+							} else {
+								for c := 0; c < ch; c++ {
+									unsafe {
+										acc_ptr[c] += f64(src[c]) * w
+									}
+								}
+							}
+						} else if k < base_seen {
+							h_off := int(k - hist_start) * ch
+							for c := 0; c < ch; c++ {
+								unsafe {
+									acc_ptr[c] += h_ptr[h_off + c] * w
+								}
+							}
+						} else {
+							s_off := int(k - base_seen) * ch
+							for c := 0; c < ch; c++ {
+								unsafe {
+									acc_ptr[c] += f64(src[s_off + c]) * w
+								}
 							}
 						}
 					}
 					for c := 0; c < ch; c++ {
 						v := f32(unsafe { acc_ptr[c] } / wsum)
-						if reject_nan && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
+						if checking && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
 							return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
 						}
-						target[out_base + c] = v
-					}
-				}
-			} else {
-				for c := 0; c < ch; c++ {
-					unsafe {
-						acc_ptr[c] = 0.0
-					}
-				}
-				for j := 0; j < taps; j++ {
-					w := unsafe { w_ptr[row_off + j] }
-					k := k0 + i64(j)
-					if k < 0 {
-						if had_first {
-							for c := 0; c < ch; c++ {
-								unsafe {
-									acc_ptr[c] += ff_ptr[c] * w
-								}
-							}
-						} else {
-							for c := 0; c < ch; c++ {
-								unsafe {
-									acc_ptr[c] += f64(src[c]) * w
-								}
-							}
+						if !checking {
+							dst[out_base + c] = v
 						}
-					} else if k < base_seen {
-						h_off := int(k - hist_start) * ch
+					}
+				}
+				continue
+			}
+
+			cc := cubic_phase_coeffs(phase, inv_up_p, p_cnt, taps, wsum_ptr)
+			for c := 0; c < ch; c++ {
+				unsafe {
+					acc_ptr[c] = 0.0
+				}
+			}
+			for j := 0; j < taps; j++ {
+				w := unsafe {
+					cc.k0 * w_ptr[cc.off0 + j] + cc.k1 * w_ptr[cc.off1 + j] +
+						cc.k2 * w_ptr[cc.off2 + j] + cc.k3 * w_ptr[cc.off3 + j]
+				}
+				k := k0 + i64(j)
+				if k < 0 {
+					if had_first {
 						for c := 0; c < ch; c++ {
 							unsafe {
-								acc_ptr[c] += h_ptr[h_off + c] * w
+								acc_ptr[c] += ff_ptr[c] * w
 							}
 						}
 					} else {
-						s_off := int(k - base_seen) * ch
 						for c := 0; c < ch; c++ {
 							unsafe {
-								acc_ptr[c] += f64(src[s_off + c]) * w
+								acc_ptr[c] += f64(src[c]) * w
 							}
 						}
 					}
-				}
-				for c := 0; c < ch; c++ {
-					v := f32(unsafe { acc_ptr[c] } / wsum)
-					if reject_nan && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
-						return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
-					}
-					target[out_base + c] = v
-				}
-			}
-			continue
-		}
-
-		cc := cubic_phase_coeffs(phase, inv_up_p, p_cnt, taps, wsum_ptr)
-		for c := 0; c < ch; c++ {
-			unsafe {
-				acc_ptr[c] = 0.0
-			}
-		}
-		for j := 0; j < taps; j++ {
-			w := unsafe {
-				cc.k0 * w_ptr[cc.off0 + j] + cc.k1 * w_ptr[cc.off1 + j] +
-					cc.k2 * w_ptr[cc.off2 + j] + cc.k3 * w_ptr[cc.off3 + j]
-			}
-			k := k0 + i64(j)
-			if k < 0 {
-				if had_first {
+				} else if k < base_seen {
+					h_off := int(k - hist_start) * ch
 					for c := 0; c < ch; c++ {
 						unsafe {
-							acc_ptr[c] += ff_ptr[c] * w
+							acc_ptr[c] += h_ptr[h_off + c] * w
 						}
 					}
 				} else {
+					s_off := int(k - base_seen) * ch
 					for c := 0; c < ch; c++ {
 						unsafe {
-							acc_ptr[c] += f64(src[c]) * w
+							acc_ptr[c] += f64(src[s_off + c]) * w
 						}
 					}
 				}
-			} else if k < base_seen {
-				h_off := int(k - hist_start) * ch
-				for c := 0; c < ch; c++ {
-					unsafe {
-						acc_ptr[c] += h_ptr[h_off + c] * w
-					}
+			}
+			for c := 0; c < ch; c++ {
+				v := f32(unsafe { acc_ptr[c] })
+				if checking && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
+					return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
 				}
-			} else {
-				s_off := int(k - base_seen) * ch
-				for c := 0; c < ch; c++ {
-					unsafe {
-						acc_ptr[c] += f64(src[s_off + c]) * w
-					}
+				if !checking {
+					dst[out_base + c] = v
 				}
 			}
 		}
-		for c := 0; c < ch; c++ {
-			v := f32(unsafe { acc_ptr[c] })
-			if reject_nan && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
-				return errors.new_literal(err_non_finite, .invalid_input, 'resampled audio sample overflowed to non-finite f32')
-			}
-			target[out_base + c] = v
+		if !checking {
+			break
 		}
-	}
-	if needs_stage && emit_samples > 0 {
-		unsafe { vmemcpy(dst.data, stage.data, emit_samples * int(sizeof(f32))) }
+		checking = false
 	}
 	if !had_first && chunk_frames > 0 {
 		mut ff_mv := r.first_frame.as_mut_view()!
@@ -1941,8 +1947,6 @@ pub fn (mut r Resampler) flush_f32_into(mut dst []f32) !int {
 	}
 	ch := int(r.cfg.in_spec.channels)
 	rem_frames := rem_samples / ch
-	reject_nan := r.cfg.nan_policy == .reject
-
 	wv := r.pt.weights.as_view()!
 	w_ptr := unsafe { &f64(wv.raw_ptr()) }
 	sv := r.pt.wsums.as_view()!
@@ -1965,110 +1969,120 @@ pub fn (mut r Resampler) flush_f32_into(mut dst []f32) !int {
 	hist_start := base_seen - i64(r.hist_len)
 	last_h_off := (r.hist_len - 1) * ch
 
-	mut stage := []f32{len: rem_samples, cap: rem_samples}
-	defer {
-		unsafe { stage.free() }
-	}
 	mut cur_center := r.cur_center
 	mut cur_phase := r.cur_phase
-	for o := 0; o < rem_frames; o++ {
-		center := i64(cur_center)
-		phase := cur_phase
-		next_p := cur_phase + down
-		cur_center += next_p / up
-		cur_phase = next_p % up
+	mut checking := r.cfg.nan_policy == .reject
+	for {
+		cur_center = r.cur_center
+		cur_phase = r.cur_phase
+		for o := 0; o < rem_frames; o++ {
+			center := i64(cur_center)
+			phase := cur_phase
+			next_p := cur_phase + down
+			cur_center += next_p / up
+			cur_phase = next_p % up
 
-		k0 := center - i64(half) + 1
-		out_base := o * ch
-		if exact {
-			row_off := int(phase) * taps
-			wsum := unsafe { wsum_ptr[int(phase)] }
-			if wsum == 0.0 {
+			k0 := center - i64(half) + 1
+			out_base := o * ch
+			if exact {
+				row_off := int(phase) * taps
+				wsum := unsafe { wsum_ptr[int(phase)] }
+				if wsum == 0.0 {
+					if !checking {
+						for c := 0; c < ch; c++ {
+							dst[out_base + c] = 0.0
+						}
+					}
+					continue
+				}
 				for c := 0; c < ch; c++ {
-					stage[out_base + c] = 0.0
-				}
-				continue
-			}
-			for c := 0; c < ch; c++ {
-				unsafe {
-					acc_ptr[c] = 0.0
-				}
-			}
-			for j := 0; j < taps; j++ {
-				w := unsafe { w_ptr[row_off + j] }
-				k := k0 + i64(j)
-				if k < 0 {
-					for c := 0; c < ch; c++ {
-						unsafe {
-							acc_ptr[c] += ff_ptr[c] * w
-						}
+					unsafe {
+						acc_ptr[c] = 0.0
 					}
-				} else if k < base_seen {
-					h_off := int(k - hist_start) * ch
-					for c := 0; c < ch; c++ {
-						unsafe {
-							acc_ptr[c] += h_ptr[h_off + c] * w
+				}
+				for j := 0; j < taps; j++ {
+					w := unsafe { w_ptr[row_off + j] }
+					k := k0 + i64(j)
+					if k < 0 {
+						for c := 0; c < ch; c++ {
+							unsafe {
+								acc_ptr[c] += ff_ptr[c] * w
+							}
 						}
-					}
-				} else {
-					for c := 0; c < ch; c++ {
-						unsafe {
-							acc_ptr[c] += h_ptr[last_h_off + c] * w
+					} else if k < base_seen {
+						h_off := int(k - hist_start) * ch
+						for c := 0; c < ch; c++ {
+							unsafe {
+								acc_ptr[c] += h_ptr[h_off + c] * w
+							}
+						}
+					} else {
+						for c := 0; c < ch; c++ {
+							unsafe {
+								acc_ptr[c] += h_ptr[last_h_off + c] * w
+							}
 						}
 					}
 				}
-			}
-			for c := 0; c < ch; c++ {
-				v := f32(unsafe { acc_ptr[c] } / wsum)
-				if reject_nan && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
-					return errors.new_literal(err_non_finite, .invalid_input, 'flushed audio sample overflowed to non-finite f32')
-				}
-				stage[out_base + c] = v
-			}
-		} else {
-			cc := cubic_phase_coeffs(phase, inv_up_p, p_cnt, taps, wsum_ptr)
-			for c := 0; c < ch; c++ {
-				unsafe {
-					acc_ptr[c] = 0.0
-				}
-			}
-			for j := 0; j < taps; j++ {
-				w := unsafe {
-					cc.k0 * w_ptr[cc.off0 + j] + cc.k1 * w_ptr[cc.off1 + j] +
-						cc.k2 * w_ptr[cc.off2 + j] + cc.k3 * w_ptr[cc.off3 + j]
-				}
-				k := k0 + i64(j)
-				if k < 0 {
-					for c := 0; c < ch; c++ {
-						unsafe {
-							acc_ptr[c] += ff_ptr[c] * w
-						}
+				for c := 0; c < ch; c++ {
+					v := f32(unsafe { acc_ptr[c] } / wsum)
+					if checking && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
+						return errors.new_literal(err_non_finite, .invalid_input, 'flushed audio sample overflowed to non-finite f32')
 					}
-				} else if k < base_seen {
-					h_off := int(k - hist_start) * ch
-					for c := 0; c < ch; c++ {
-						unsafe {
-							acc_ptr[c] += h_ptr[h_off + c] * w
-						}
-					}
-				} else {
-					for c := 0; c < ch; c++ {
-						unsafe {
-							acc_ptr[c] += h_ptr[last_h_off + c] * w
-						}
+					if !checking {
+						dst[out_base + c] = v
 					}
 				}
-			}
-			for c := 0; c < ch; c++ {
-				v := f32(unsafe { acc_ptr[c] })
-				if reject_nan && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
-					return errors.new_literal(err_non_finite, .invalid_input, 'flushed audio sample overflowed to non-finite f32')
+			} else {
+				cc := cubic_phase_coeffs(phase, inv_up_p, p_cnt, taps, wsum_ptr)
+				for c := 0; c < ch; c++ {
+					unsafe {
+						acc_ptr[c] = 0.0
+					}
 				}
-				stage[out_base + c] = v
+				for j := 0; j < taps; j++ {
+					w := unsafe {
+						cc.k0 * w_ptr[cc.off0 + j] + cc.k1 * w_ptr[cc.off1 + j] +
+							cc.k2 * w_ptr[cc.off2 + j] + cc.k3 * w_ptr[cc.off3 + j]
+					}
+					k := k0 + i64(j)
+					if k < 0 {
+						for c := 0; c < ch; c++ {
+							unsafe {
+								acc_ptr[c] += ff_ptr[c] * w
+							}
+						}
+					} else if k < base_seen {
+						h_off := int(k - hist_start) * ch
+						for c := 0; c < ch; c++ {
+							unsafe {
+								acc_ptr[c] += h_ptr[h_off + c] * w
+							}
+						}
+					} else {
+						for c := 0; c < ch; c++ {
+							unsafe {
+								acc_ptr[c] += h_ptr[last_h_off + c] * w
+							}
+						}
+					}
+				}
+				for c := 0; c < ch; c++ {
+					v := f32(unsafe { acc_ptr[c] })
+					if checking && (math.is_nan(f64(v)) || math.is_inf(f64(v), 0)) {
+						return errors.new_literal(err_non_finite, .invalid_input, 'flushed audio sample overflowed to non-finite f32')
+					}
+					if !checking {
+						dst[out_base + c] = v
+					}
+				}
 			}
 		}
+		if !checking {
+			break
+		}
+		checking = false
 	}
-	unsafe { vmemcpy(dst.data, stage.data, rem_samples * int(sizeof(f32))) }
 	r.out_frames_emitted += u64(rem_frames)
 	r.cur_center = cur_center
 	r.cur_phase = cur_phase

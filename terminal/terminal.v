@@ -217,35 +217,76 @@ fn append_str_buf(mut buf []u8, s string) {
 	append_bytes_buf(mut buf, s.str, s.len)
 }
 
-fn append_u64_buf(mut buf []u8, v u64) {
-	if v == 0 {
-		buf << `0`
-		return
+// A nil destination counts bytes without writing. Writers are used only after a size check.
+struct OutputWriter {
+	dst &u8 = unsafe { nil }
+mut:
+	len int
+}
+
+fn (mut w OutputWriter) byte(b u8) {
+	if w.dst != unsafe { nil } {
+		unsafe { w.dst[w.len] = b }
 	}
+	w.len++
+}
+
+fn (mut w OutputWriter) bytes(src &u8, len int) {
+	if w.dst != unsafe { nil } && len > 0 {
+		unsafe { vmemcpy(w.dst + w.len, src, len) }
+	}
+	w.len += len
+}
+
+fn (mut w OutputWriter) text(s string) {
+	w.bytes(s.str, s.len)
+}
+
+fn (mut w OutputWriter) decimal(v u64) {
 	mut tmp := [20]u8{}
-	mut n := 0
+	mut n := tmp.len
 	mut cur := v
-	for cur > 0 {
+	for {
+		n--
 		tmp[n] = u8(`0` + (cur % 10))
-		n++
 		cur /= 10
+		if cur == 0 {
+			break
+		}
 	}
-	for i := n - 1; i >= 0; i-- {
-		buf << tmp[i]
+	w.bytes(&tmp[n], tmp.len - n)
+}
+
+fn (mut w OutputWriter) signed_decimal(v i64) {
+	if v < 0 {
+		w.byte(`-`)
+		w.decimal(u64(-(v + 1)) + 1)
+	} else {
+		w.decimal(u64(v))
 	}
 }
 
-fn append_i64_buf(mut buf []u8, v i64) {
-	if v < 0 {
-		buf << `-`
-		if v == min_i64 {
-			append_u64_buf(mut buf, u64(max_i64) + 1)
-		} else {
-			append_u64_buf(mut buf, u64(-v))
-		}
-		return
+fn write_health_text(report &app.HealthReport, mut out OutputWriter) {
+	out.text('kind=')
+	out.text(probe_kind_name(report.kind))
+	out.text(' overall=')
+	out.text(health_status_name(report.overall))
+	out.text(' healthy=')
+	out.signed_decimal(i64(report.healthy_count))
+	out.text(' degraded=')
+	out.signed_decimal(i64(report.degraded_count))
+	out.text(' unhealthy=')
+	out.signed_decimal(i64(report.unhealthy_count))
+	out.byte(`\n`)
+	for sv in report.services {
+		out.text('  ')
+		out.text(sv.name)
+		out.text(': ')
+		out.text(health_status_name(sv.status))
+		out.text(' (code=')
+		out.signed_decimal(i64(sv.error_code))
+		out.text(')\n')
 	}
-	append_u64_buf(mut buf, u64(v))
 }
 
 // format_health_report_into serializes an app.HealthReport as human text or RFC 8259 JSON into dst (error-atomic).
@@ -312,43 +353,16 @@ pub fn format_health_report_into(report &app.HealthReport, mut dst []u8, format 
 		}
 		return n
 	}
-	mut buf := []u8{cap: 256}
-	unsafe {
-		buf.flags.set(.noslices)
-	}
-	defer {
-		if buf.cap > 0 {
-			unsafe { buf.free() }
-		}
-	}
-	append_str_buf(mut buf, 'kind=')
-	append_str_buf(mut buf, probe_kind_name(report.kind))
-	append_str_buf(mut buf, ' overall=')
-	append_str_buf(mut buf, health_status_name(report.overall))
-	append_str_buf(mut buf, ' healthy=')
-	append_i64_buf(mut buf, i64(report.healthy_count))
-	append_str_buf(mut buf, ' degraded=')
-	append_i64_buf(mut buf, i64(report.degraded_count))
-	append_str_buf(mut buf, ' unhealthy=')
-	append_i64_buf(mut buf, i64(report.unhealthy_count))
-	append_str_buf(mut buf, '\n')
-	for i := 0; i < report.services.len; i++ {
-		sv := report.services[i]
-		append_str_buf(mut buf, '  ')
-		append_str_buf(mut buf, sv.name)
-		append_str_buf(mut buf, ': ')
-		append_str_buf(mut buf, health_status_name(sv.status))
-		append_str_buf(mut buf, ' (code=')
-		append_i64_buf(mut buf, i64(sv.error_code))
-		append_str_buf(mut buf, ')\n')
-	}
-	if dst.len < buf.len {
+	mut count := OutputWriter{}
+	write_health_text(report, mut count)
+	if dst.len < count.len {
 		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for health report')
 	}
-	if buf.len > 0 {
-		unsafe { vmemcpy(dst.data, buf.data, buf.len) }
+	mut out := OutputWriter{
+		dst: dst.data
 	}
-	return buf.len
+	write_health_text(report, mut out)
+	return out.len
 }
 
 // FlagSpec defines one named CLI flag (optional single ASCII short flag).
@@ -1193,11 +1207,12 @@ pub fn (c TableConfig) validate() ! {
 // Single owner; call destroy() idempotently under -gc none.
 pub struct Table {
 mut:
-	cfg         TableConfig
-	aligns      []ColumnAlign
-	headers     []string
-	rows        [][]string
-	initialized bool
+	cfg           TableConfig
+	aligns        []ColumnAlign
+	headers       []string
+	rows          [][]string
+	column_widths []int
+	initialized   bool
 }
 
 // new_table creates an empty bounded Table from validated TableConfig.
@@ -1245,11 +1260,19 @@ pub fn (mut t Table) set_headers(headers []string) ! {
 	if t.rows.len > 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'cannot change headers after adding rows')
 	}
+	mut widths := []int{len: headers.len}
+	mut adopted := false
+	defer {
+		if !adopted {
+			unsafe { widths.free() }
+		}
+	}
 	for i := 0; i < headers.len; i++ {
-		_ = text.view(headers[i]) or {
+		w := display_width(headers[i]) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid utf-8 in table header')
 		}
+		widths[i] = if w > 0 { w } else { 1 }
 	}
 	mut new_h := []string{cap: headers.len}
 	unsafe {
@@ -1260,8 +1283,11 @@ pub fn (mut t Table) set_headers(headers []string) ! {
 	}
 	if t.headers.cap > 0 {
 		unsafe { t.headers.free() }
+		unsafe { t.column_widths.free() }
 	}
 	t.headers = new_h
+	t.column_widths = widths
+	adopted = true
 }
 
 // add_row appends one UTF-8 row matching header column count (error-atomic).
@@ -1289,18 +1315,22 @@ pub fn (mut t Table) add_row(cells []string) ! {
 		row.flags.set(.noslices)
 	}
 	for i := 0; i < cells.len; i++ {
+		w := display_width(cells[i]) or { panic('validated table cell must have a display width') }
+		if w > t.column_widths[i] {
+			t.column_widths[i] = w
+		}
 		row << if cells[i] == '' { '' } else { cells[i].clone() }
 	}
 	t.rows << row
 }
 
-fn append_spaces(mut buf []u8, n int) {
+fn (mut out OutputWriter) spaces(n int) {
 	for i := 0; i < n; i++ {
-		buf << ` `
+		out.byte(` `)
 	}
 }
 
-fn append_truncated_cell(mut buf []u8, cell string, max_cols int, policy TruncatePolicy) ! {
+fn append_truncated_cell(mut out OutputWriter, cell string, max_cols int, policy TruncatePolicy) ! {
 	tv := text.view(cell) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_utf8, .invalid_input, 'invalid utf-8 in table cell')
@@ -1318,39 +1348,69 @@ fn append_truncated_cell(mut buf []u8, cell string, max_cols int, policy Truncat
 		byte_end = g.end
 	}
 	if byte_end > 0 {
-		append_bytes_buf(mut buf, cell.str, byte_end)
+		out.bytes(cell.str, byte_end)
 	}
 	if use_ellipsis {
-		append_str_buf(mut buf, '...')
+		out.text('...')
 		used += 3
 	}
 	if used < max_cols {
-		append_spaces(mut buf, max_cols - used)
+		out.spaces(max_cols - used)
 	}
 }
 
-fn append_table_row_human(mut buf []u8, row []string, col_w []int, aligns []ColumnAlign, policy TruncatePolicy) ! {
+fn append_table_row_human(mut out OutputWriter, row []string, col_w []int, aligns []ColumnAlign, policy TruncatePolicy, limit int, drop_count int) ! {
+	mut drop := drop_count
 	for c := 0; c < row.len; c++ {
 		if c > 0 {
-			append_str_buf(mut buf, '  ')
+			out.text('  ')
 		}
 		cell := row[c]
 		cw := display_width(cell)!
-		w := col_w[c]
+		mut w := col_w[c]
+		if w > limit {
+			w = limit
+			if drop > 0 {
+				drop--
+			} else {
+				w++
+			}
+		}
 		if cw <= w {
 			pad := w - cw
 			if aligns[c] == .right {
-				append_spaces(mut buf, pad)
-				append_str_buf(mut buf, cell)
+				out.spaces(pad)
+				out.text(cell)
 			} else {
-				append_str_buf(mut buf, cell)
-				append_spaces(mut buf, pad)
+				out.text(cell)
+				out.spaces(pad)
 			}
 		} else {
-			append_truncated_cell(mut buf, cell, w, policy)!
+			append_truncated_cell(mut out, cell, w, policy)!
 		}
 	}
-	buf << `\n`
+	out.byte(`\n`)
+}
+
+fn capped_table_width(widths []int, limit int, budget int) ?int {
+	mut total := 0
+	for w in widths {
+		n := if w < limit { w } else { limit }
+		if n > budget - total {
+			return none
+		}
+		total += n
+	}
+	return total
+}
+
+fn (t &Table) write_human_table(mut out OutputWriter, limit int, extra int) ! {
+	append_table_row_human(mut out, t.headers, t.column_widths, t.aligns, t.cfg.truncate,
+		limit, extra)!
+	for row in t.rows {
+		append_table_row_human(mut out, row, t.column_widths, t.aligns, t.cfg.truncate,
+			limit, extra)!
+	}
 }
 
 // render_into writes the formatted table bounded to width columns into dst (error-atomic).
@@ -1401,69 +1461,47 @@ pub fn (t &Table) render_into(mut dst []u8, width int) !int {
 		return n
 	}
 	cols := t.headers.len
-	sep_w := 2 * (cols - 1)
-	if width < cols + sep_w {
+	if cols - 1 > (width - 1) / 3 {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'table width too narrow for columns')
 	}
-	mut col_w := []int{len: cols, cap: cols}
-	defer {
-		if col_w.cap > 0 {
-			unsafe { col_w.free() }
-		}
-	}
-	for c := 0; c < cols; c++ {
-		mut max_w := display_width(t.headers[c])!
-		for r := 0; r < t.rows.len; r++ {
-			cw := display_width(t.rows[r][c])!
-			if cw > max_w {
-				max_w = cw
-			}
-		}
-		col_w[c] = if max_w > 0 { max_w } else { 1 }
-	}
-	mut total_w := sep_w
-	for c := 0; c < cols; c++ {
-		total_w += col_w[c]
-	}
-	if total_w > width {
+	budget := width - 2 * (cols - 1)
+	mut limit := max_int
+	mut drop := 0
+	if _ := capped_table_width(t.column_widths, limit, budget) {
+	} else {
 		if t.cfg.truncate == .error_on_overflow {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'table exceeds width under error_on_overflow')
 		}
-		for total_w > width {
-			mut best_c := -1
-			mut best_w := 1
-			for c := 0; c < cols; c++ {
-				if col_w[c] > best_w {
-					best_w = col_w[c]
-					best_c = c
-				}
+		// Level the widest columns first; at the last level ties shrink left to right.
+		mut lo := 1
+		mut hi := budget
+		mut total := cols
+		for lo < hi {
+			mid := hi - (hi - lo) / 2
+			if candidate := capped_table_width(t.column_widths, mid, budget) {
+				lo = mid
+				total = candidate
+			} else {
+				hi = mid - 1
 			}
-			if best_c < 0 {
-				break
+		}
+		limit = lo
+		for w in t.column_widths {
+			if w > limit {
+				drop++
 			}
-			col_w[best_c]--
-			total_w--
 		}
+		drop -= budget - total
 	}
-	mut out := []u8{cap: 256}
-	unsafe {
-		out.flags.set(.noslices)
-	}
-	defer {
-		if out.cap > 0 {
-			unsafe { out.free() }
-		}
-	}
-	append_table_row_human(mut out, t.headers, col_w, t.aligns, t.cfg.truncate)!
-	for r := 0; r < t.rows.len; r++ {
-		append_table_row_human(mut out, t.rows[r], col_w, t.aligns, t.cfg.truncate)!
-	}
-	if dst.len < out.len {
+	mut count := OutputWriter{}
+	t.write_human_table(mut count, limit, drop)!
+	if dst.len < count.len {
 		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for table')
 	}
-	if out.len > 0 {
-		unsafe { vmemcpy(dst.data, out.data, out.len) }
+	mut out := OutputWriter{
+		dst: dst.data
 	}
+	t.write_human_table(mut out, limit, drop)!
 	return out.len
 }
 
@@ -1478,6 +1516,7 @@ pub fn (mut t Table) destroy() {
 	}
 	if t.headers.cap > 0 {
 		unsafe { t.headers.free() }
+		unsafe { t.column_widths.free() }
 	}
 	for r := 0; r < t.rows.len; r++ {
 		if t.rows[r].cap > 0 {
@@ -1573,7 +1612,8 @@ pub fn (s &Screen) is_valid() bool {
 }
 
 fn (mut s Screen) set_back_cluster(idx int, cluster string) {
-	if s.back_clusters[idx].len > 0 {
+	// Once drawn, the front buffer owns the shared cluster until the next diff.
+	if s.back_clusters[idx].len > 0 && s.back_clusters[idx].str != s.front_clusters[idx].str {
 		unsafe { s.back_clusters[idx].free() }
 	}
 	s.back_clusters[idx] = if cluster == '' { '' } else { cluster.clone() }
@@ -1696,25 +1736,25 @@ pub fn (mut s Screen) clear_back() {
 	}
 }
 
-fn append_utf8_cp(mut buf []u8, cp u32) {
+fn (mut out OutputWriter) utf8(cp u32) {
 	if (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff {
-		buf << `?`
+		out.byte(`?`)
 		return
 	}
 	if cp <= 0x7f {
-		buf << u8(cp)
+		out.byte(u8(cp))
 	} else if cp <= 0x7ff {
-		buf << u8(0xc0 | (cp >> 6))
-		buf << u8(0x80 | (cp & 0x3f))
+		out.byte(u8(0xc0 | (cp >> 6)))
+		out.byte(u8(0x80 | (cp & 0x3f)))
 	} else if cp <= 0xffff {
-		buf << u8(0xe0 | (cp >> 12))
-		buf << u8(0x80 | ((cp >> 6) & 0x3f))
-		buf << u8(0x80 | (cp & 0x3f))
+		out.byte(u8(0xe0 | (cp >> 12)))
+		out.byte(u8(0x80 | ((cp >> 6) & 0x3f)))
+		out.byte(u8(0x80 | (cp & 0x3f)))
 	} else {
-		buf << u8(0xf0 | (cp >> 18))
-		buf << u8(0x80 | ((cp >> 12) & 0x3f))
-		buf << u8(0x80 | ((cp >> 6) & 0x3f))
-		buf << u8(0x80 | (cp & 0x3f))
+		out.byte(u8(0xf0 | (cp >> 18)))
+		out.byte(u8(0x80 | ((cp >> 12) & 0x3f)))
+		out.byte(u8(0x80 | ((cp >> 6) & 0x3f)))
+		out.byte(u8(0x80 | (cp & 0x3f)))
 	}
 }
 
@@ -1740,20 +1780,32 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 		}
 	}
 	use_color := s.cfg.caps.effective_color() != .disabled
-	est_cap := if use_color { changed * 4 + 64 } else { changed * 8 + 64 }
-	mut init_cap := if est_cap < 256 { 256 } else { est_cap }
-	if init_cap > s.cfg.max_frame_bytes {
-		init_cap = s.cfg.max_frame_bytes
+	mut count := OutputWriter{}
+	s.write_diff(mut count, use_color)!
+	if dst.len < count.len {
+		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for screen diff')
 	}
-	mut out := []u8{cap: init_cap}
-	unsafe {
-		out.flags.set(.noslices)
+	mut out := OutputWriter{
+		dst: dst.data
 	}
-	defer {
-		if out.cap > 0 {
-			unsafe { out.free() }
+	s.write_diff(mut out, use_color)!
+	for i := 0; i < s.back.len; i++ {
+		s.front[i] = s.back[i]
+		if s.front_clusters[i].str != s.back_clusters[i].str {
+			if s.front_clusters[i].len > 0 {
+				unsafe { s.front_clusters[i].free() }
+			}
+			s.front_clusters[i] = s.back_clusters[i]
 		}
 	}
+	return DiffReport{
+		changed_cells: changed
+		bytes_written: out.len
+		color_emitted: use_color
+	}
+}
+
+fn (s &Screen) write_diff(mut out OutputWriter, use_color bool) ! {
 	// Restrict cursor elision to the physical terminal margin (min of logical screen and caps width).
 	safe_width := if s.cfg.caps.width < s.cfg.width { s.cfg.caps.width } else { s.cfg.width }
 	mut style_active := false
@@ -1778,39 +1830,39 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 				cur_ascii_safe := s.back_clusters[idx].len == 0 && c.width == 1
 					&& c.rune_val >= 0x20 && c.rune_val <= 0x7e
 				if !cursor_valid || !cur_ascii_safe || cur_x != x {
-					append_str_buf(mut out, '\x1b[')
-					append_u64_buf(mut out, u64(y + 1))
-					out << `;`
-					append_u64_buf(mut out, u64(x + 1))
-					out << `H`
+					out.text('\x1b[')
+					out.decimal(u64(y + 1))
+					out.byte(`;`)
+					out.decimal(u64(x + 1))
+					out.byte(`H`)
 				}
 				if !style_active {
 					// Leading 0 clears any externally inherited SGR attributes at frame entry.
-					append_str_buf(mut out, '\x1b[0;38;5;')
-					append_u64_buf(mut out, u64(c.fg))
-					append_str_buf(mut out, ';48;5;')
-					append_u64_buf(mut out, u64(c.bg))
-					out << `m`
+					out.text('\x1b[0;38;5;')
+					out.decimal(u64(c.fg))
+					out.text(';48;5;')
+					out.decimal(u64(c.bg))
+					out.byte(`m`)
 					cur_fg = c.fg
 					cur_bg = c.bg
 					style_active = true
 				} else if c.fg != cur_fg && c.bg != cur_bg {
-					append_str_buf(mut out, '\x1b[38;5;')
-					append_u64_buf(mut out, u64(c.fg))
-					append_str_buf(mut out, ';48;5;')
-					append_u64_buf(mut out, u64(c.bg))
-					out << `m`
+					out.text('\x1b[38;5;')
+					out.decimal(u64(c.fg))
+					out.text(';48;5;')
+					out.decimal(u64(c.bg))
+					out.byte(`m`)
 					cur_fg = c.fg
 					cur_bg = c.bg
 				} else if c.fg != cur_fg {
-					append_str_buf(mut out, '\x1b[38;5;')
-					append_u64_buf(mut out, u64(c.fg))
-					out << `m`
+					out.text('\x1b[38;5;')
+					out.decimal(u64(c.fg))
+					out.byte(`m`)
 					cur_fg = c.fg
 				} else if c.bg != cur_bg {
-					append_str_buf(mut out, '\x1b[48;5;')
-					append_u64_buf(mut out, u64(c.bg))
-					out << `m`
+					out.text('\x1b[48;5;')
+					out.decimal(u64(c.bg))
+					out.byte(`m`)
 					cur_bg = c.bg
 				}
 				if out.len > s.cfg.max_frame_bytes {
@@ -1820,10 +1872,10 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 					if s.back_clusters[idx].len > s.cfg.max_frame_bytes - out.len {
 						return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
 					}
-					append_str_buf(mut out, s.back_clusters[idx])
+					out.text(s.back_clusters[idx])
 					cursor_valid = false
 				} else {
-					append_utf8_cp(mut out, c.rune_val)
+					out.utf8(c.rune_val)
 					if cur_ascii_safe && x + 1 < safe_width {
 						cur_x = x + 1
 						cursor_valid = true
@@ -1832,10 +1884,10 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 					}
 				}
 			} else {
-				append_u64_buf(mut out, u64(y))
-				out << `,`
-				append_u64_buf(mut out, u64(x))
-				out << `:`
+				out.decimal(u64(y))
+				out.byte(`,`)
+				out.decimal(u64(x))
+				out.byte(`:`)
 				if out.len > s.cfg.max_frame_bytes {
 					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
 				}
@@ -1843,11 +1895,11 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 					if s.back_clusters[idx].len > s.cfg.max_frame_bytes - out.len {
 						return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
 					}
-					append_str_buf(mut out, s.back_clusters[idx])
+					out.text(s.back_clusters[idx])
 				} else {
-					append_utf8_cp(mut out, c.rune_val)
+					out.utf8(c.rune_val)
 				}
-				out << `\n`
+				out.byte(`\n`)
 			}
 			if out.len > s.cfg.max_frame_bytes {
 				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
@@ -1858,31 +1910,7 @@ pub fn (mut s Screen) draw_diff_into(mut dst []u8) !DiffReport {
 		if 4 > s.cfg.max_frame_bytes - out.len {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'screen diff exceeds max_frame_bytes')
 		}
-		append_str_buf(mut out, '\x1b[0m')
-	}
-	if dst.len < out.len {
-		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for screen diff')
-	}
-	if out.len > 0 {
-		unsafe { vmemcpy(dst.data, out.data, out.len) }
-	}
-	for i := 0; i < s.back.len; i++ {
-		s.front[i] = s.back[i]
-		if s.front_clusters[i] != s.back_clusters[i] {
-			if s.front_clusters[i].len > 0 {
-				unsafe { s.front_clusters[i].free() }
-			}
-			s.front_clusters[i] = if s.back_clusters[i] == '' {
-				''
-			} else {
-				s.back_clusters[i].clone()
-			}
-		}
-	}
-	return DiffReport{
-		changed_cells: changed
-		bytes_written: out.len
-		color_emitted: use_color
+		out.text('\x1b[0m')
 	}
 }
 
@@ -1899,6 +1927,11 @@ pub fn (mut s Screen) destroy() {
 		unsafe { s.back.free() }
 	}
 	if s.front_clusters.cap > 0 {
+		for i := 0; i < s.front_clusters.len; i++ {
+			if s.front_clusters[i].str == s.back_clusters[i].str {
+				s.back_clusters[i] = ''
+			}
+		}
 		unsafe { s.front_clusters.free() }
 	}
 	if s.back_clusters.cap > 0 {
@@ -2003,37 +2036,35 @@ pub fn (mut p Progress) update_into(current u64, mut dst []u8) !ProgressOutcome 
 			percent:       percent
 		}
 	}
-	mut out := []u8{cap: 64}
-	unsafe {
-		out.flags.set(.noslices)
-	}
-	defer {
-		if out.cap > 0 {
-			unsafe { out.free() }
-		}
-	}
-	out << `\r`
-	if p.label != '' {
-		append_str_buf(mut out, p.label)
-		out << ` `
-	}
-	append_u64_buf(mut out, u64(percent))
-	out << `%`
-	if current >= p.cfg.total {
-		out << `\n`
-	}
-	if dst.len < out.len {
+	final_draw := current >= p.cfg.total
+	mut count := OutputWriter{}
+	write_progress(mut count, p.label, percent, final_draw)
+	if dst.len < count.len {
 		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'destination buffer too small for progress')
 	}
-	if out.len > 0 {
-		unsafe { vmemcpy(dst.data, out.data, out.len) }
+	mut out := OutputWriter{
+		dst: dst.data
 	}
+	write_progress(mut out, p.label, percent, final_draw)
 	p.has_drawn = true
 	p.last_draw_ns = now
 	return ProgressOutcome{
 		emitted:       true
 		bytes_written: out.len
 		percent:       percent
+	}
+}
+
+fn write_progress(mut out OutputWriter, label string, percent u8, final_draw bool) {
+	out.byte(`\r`)
+	if label != '' {
+		out.text(label)
+		out.byte(` `)
+	}
+	out.decimal(u64(percent))
+	out.byte(`%`)
+	if final_draw {
+		out.byte(`\n`)
 	}
 }
 
